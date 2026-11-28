@@ -70,7 +70,7 @@ struct AppShellView: View {
                 ),
                 pendingSession: appState.pendingSession,
                 totalSessionCount: listedRecordingSessions.count + importedSessions.count,
-                isNewSessionIdle: appState.newSessionViewModel.isIdle,
+                isNewSessionIdle: !appState.captureCoordinator.hasRecording,
                 selection: $selectedSession,
                 onDiscardPendingSession: { appState.discardPendingSession() },
                 searchFocusRequest: searchFocusRequest,
@@ -688,7 +688,7 @@ struct AppShellView: View {
             selection: selectedSession,
             availability: commandAvailability,
             isPlaying: audioPlayerViewModel.isPlaying,
-            isRecordingPaused: appState.newSessionViewModel.isPaused,
+            isRecordingPaused: appState.captureCoordinator.phase == .paused,
             isEditingText: textEditingObserver.isEditingText,
             isRawMarkdownShown: isRawMarkdownShown,
             actions: MainWindowActions(
@@ -734,7 +734,7 @@ struct AppShellView: View {
     private var commandAvailability: SessionCommandAvailability {
         SessionCommandAvailability(
             selection: commandSelection,
-            isRecordingRunning: !appState.newSessionViewModel.isIdle,
+            isRecordingRunning: appState.captureCoordinator.hasRecording,
             isTranscriptShown: isTranscriptShown,
             hasLoadedAudio: audioPlayerViewModel.isReady,
             // The session search field is always in the window, so Find always has a target.
@@ -852,7 +852,8 @@ struct AppShellView: View {
         guard !isApplyingSessionEdit else { return }
         startNewSession()
         let viewModel = appState.newSessionViewModel
-        guard viewModel.canRecord, let pendingSession = appState.pendingSession else {
+        guard viewModel.canRecord, !appState.captureCoordinator.hasRecording,
+              let pendingSession = appState.pendingSession else {
             return
         }
 

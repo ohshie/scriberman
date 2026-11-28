@@ -5,35 +5,17 @@ import Foundation
 import SwiftData
 import Synchronization
 
+/// The Recording service as callers see it: five commands and a stream of events.
 protocol RecordingServiceProtocol: Sendable {
-    func isRecording() async -> Bool
-    func audioLevel() async -> Float
-    func audioLevels() async -> (mic: Float, app: Float)
-    /// When each source last produced sustained audio activity. Unlike `audioLevels()`,
-    /// these stop advancing when a source stops delivering buffers, so they can be used to
-    /// measure idleness. `nil` means the source has never been active (or is not tracked).
-    func activityTimestamps() async -> (mic: Date?, app: Date?)
-    /// Frames written per source since capture started. Unlike `audioLevels()` and
-    /// `activityTimestamps()`, this counts buffers landed rather than sound detected, so a silent
-    /// room still reports a healthy capture. `mic` is `nil` under the recorder fallback, which does
-    /// not write through the shared file streamer; `app` is `nil` when app audio is not captured.
-    func captureFrameCounts() async -> (mic: Int64?, app: Int64?, micWriteFailures: Int, appWriteFailures: Int)
-
     /// Starts a recording of `request` and returns once the start check passed, with the phase
     /// `starting` meanwhile. A failed app capture falls back to the microphone alone, then a failed
     /// chosen microphone to the system default. Throws the last attempt's error when every attempt
     /// fails, and `RecordingStartCheckFailure` when nothing was written before and after one
     /// restart. A stop during the start cancels it: it throws `CancellationError`.
     func start(_ request: RecordingRequest) async throws -> RecordingStart
-    /// Stops the recording, paused or not, and returns its saved session. A stop during a stop
-    /// joins it. Nil when nothing was recording or the session could not be saved.
-    @discardableResult
-    func stop() async -> UUID?
-    func consumePendingError() async -> RecordingError?
-    func retargetMic(desiredDeviceUID: String?) async
-    /// Whether the current recording is capturing the screen. Screen capture that fails to start
-    /// leaves the recording running without video, so a start asked for a display may not have one.
-    func isScreenCaptureActive() async -> Bool
+    /// Stops the recording, paused or not, and returns once the phase is idle. A stop during a
+    /// stop joins it. The ending is sent on the event stream before the idle snapshot.
+    func stop() async
     /// Pauses the recording once the microphone has written audio. Joins a pause in flight, waits
     /// for a resume in flight, and does nothing unless a recording runs or is paused.
     func pause() async
@@ -41,10 +23,9 @@ protocol RecordingServiceProtocol: Sendable {
     /// audio, and does nothing unless the recording is paused. Throws when capture could not be
     /// restarted; the recording then stays paused.
     func resume() async throws
-    /// True while a recording is paused. `isRecording()` stays true.
-    func isPaused() async -> Bool
-    /// The microphone the recording is capturing. Nil when no recording runs.
-    func capturedMicrophone() async -> CapturedMicrophone?
+    /// Moves microphone capture to `device`, nil for the system default. Does nothing unless a
+    /// recording runs.
+    func retargetMic(_ device: AudioInputDevice?) async
     /// Snapshots of the live recording: the current one at once, then one every 50 ms while the
     /// phase is not idle, and one at once on every phase change. Each ending is sent after its
     /// session is saved and its finalization scheduled, before the idle snapshot.
@@ -162,6 +143,9 @@ struct RecordingEnding: Equatable, Sendable {
     /// The saved Recording session. Nil when the recording could not be saved.
     var sessionID: UUID?
     var reason: Reason
+    /// What capture last reported and no restart or resume cleared, such as a capture stream
+    /// that stopped. Shown after the recording ends.
+    var error: RecordingError? = nil
 }
 
 /// What the Recording service publishes about a live recording.

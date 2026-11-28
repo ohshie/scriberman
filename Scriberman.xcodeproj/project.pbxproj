@@ -301,7 +301,7 @@
 		79E005DE2F767ABC00D3EAD9 /* AppAudioService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79E005DD2F767ABC00D3EAD9 /* AppAudioService.swift */; };
 		79E005E02F767AE100D3EAD9 /* AppAudioServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79E005DF2F767AE100D3EAD9 /* AppAudioServiceTests.swift */; };
 		7ABB63E28F5C4843C5203244 /* MockTranscriptionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 533164BEA51E4E4A0EA33B0E /* MockTranscriptionService.swift */; };
-		86767BA4F9AF6E4E30782B9E /* MockRecordingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDB34ACA26BE9E4D8CC45D74 /* MockRecordingService.swift */; };
+		86767BA4F9AF6E4E30782B9E /* FakeRecordingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDB34ACA26BE9E4D8CC45D74 /* FakeRecordingService.swift */; };
 		8875A7B9DB44C4468FE50F93 /* ServiceContainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADD6117B43940D993554EB33 /* ServiceContainer.swift */; };
 		89EB4800C21A7DBD573FE1B2 /* JobsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4F2C579DEA6DCCA2A080BC3 /* JobsViewModel.swift */; };
 		9A583E50E1311ABB934AEAB7 /* SessionFiltering.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1FA3D6FB89B1FDC300246E2 /* SessionFiltering.swift */; };
@@ -766,7 +766,7 @@
 		6AB0B87957004B8ABC05A9BB /* SpeakerNameSuggestionsTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SpeakerNameSuggestionsTests.swift; sourceTree = "<group>"; };
 		29ED5AFE1EC64742AD93E62A /* TranscriptSpeakerEditingTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TranscriptSpeakerEditingTests.swift; sourceTree = "<group>"; };
 		E6B44A3BD4A39AE7EB75ED6B /* TokenStitcherTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TokenStitcherTests.swift; sourceTree = "<group>"; };
-		EDB34ACA26BE9E4D8CC45D74 /* MockRecordingService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MockRecordingService.swift; sourceTree = "<group>"; };
+		EDB34ACA26BE9E4D8CC45D74 /* FakeRecordingService.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FakeRecordingService.swift; sourceTree = "<group>"; };
 		F0A1B2C3D4E5F60718293A42 /* AppAudioStreamOutputHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAudioStreamOutputHandler.swift; sourceTree = "<group>"; };
 		F0A1B2C3D4E5F60718293A43 /* RunningApplicationProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunningApplicationProvider.swift; sourceTree = "<group>"; };
 		F0A1B2C3D4E5F60718293A44 /* AppAudioServiceProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAudioServiceProtocol.swift; sourceTree = "<group>"; };
@@ -1017,7 +1017,7 @@
 				35CA226089AF1CF8964B5308 /* MockCalendarService.swift */,
 				B66B66B66B66B66B66B66B66 /* MockKeychainStore.swift */,
 				CAF842F5B9E1984303EB2565 /* ExtensionAPIFakes.swift */,
-				EDB34ACA26BE9E4D8CC45D74 /* MockRecordingService.swift */,
+				EDB34ACA26BE9E4D8CC45D74 /* FakeRecordingService.swift */,
 				C4A24E4069AF734D90C9236E /* MockWorkspaceService.swift */,
 				463BF1078BEDB83199A47BE3 /* MockScreenCaptureService.swift */,
 				AB83548471615C8E71B7B7CB /* MockAppAudioService.swift */,
@@ -1962,7 +1962,7 @@
 				79DCE4272F77D13C0024DC26 /* AppShellSidebarRegressionTests.swift in Sources */,
 				79E005D82F76758000D3EAD9 /* AudioDeviceServiceTests.swift in Sources */,
 				7910095B2F783E9B00225294 /* RetranscriptionServiceTests.swift in Sources */,
-				86767BA4F9AF6E4E30782B9E /* MockRecordingService.swift in Sources */,
+				86767BA4F9AF6E4E30782B9E /* FakeRecordingService.swift in Sources */,
 				D0AD07DBAD50A6EF4CD90C2B /* MockWorkspaceService.swift in Sources */,
 				48A7594660E5D5C262824C48 /* MockScreenCaptureService.swift in Sources */,
 				4D1CD0278B0837C02AA8C3B8 /* MockAppAudioService.swift in Sources */,
