@@ -31,7 +31,7 @@ struct RecordingServicePauseTests {
 
     /// Holds one operation at a chosen suspension point until the test releases it.
     private final class Suspender: @unchecked Sendable {
-        enum Point: Sendable { case captureStart, streamUpdate }
+        enum Point: Sendable { case captureStart, streamUpdate, streamStop }
         private let lock = NSLock()
         private var armed: [Point] = []
         private var waiting: CheckedContinuation<Void, Never>?
@@ -77,18 +77,25 @@ struct RecordingServicePauseTests {
 
     /// Runs `onStop` while the stream stops, when a real stream still drains queued buffers.
     private final class StubStream: UnifiedCaptureStreaming, @unchecked Sendable {
+        let onStopping: @Sendable () async -> Void
         let onStop: @Sendable () -> Void
         let onUpdate: @Sendable (String?) async throws -> Void
         private let lock = NSLock()
         private var _isStopped = false
         var isStopped: Bool { lock.withLock { _isStopped } }
-        init(onStop: @escaping @Sendable () -> Void, onUpdate: @escaping @Sendable (String?) async throws -> Void) {
+        init(
+            onStopping: @escaping @Sendable () async -> Void = {},
+            onStop: @escaping @Sendable () -> Void,
+            onUpdate: @escaping @Sendable (String?) async throws -> Void
+        ) {
+            self.onStopping = onStopping
             self.onStop = onStop
             self.onUpdate = onUpdate
         }
         func addStreamOutput(_: SCStreamOutput, type _: SCStreamOutputType, sampleHandlerQueue _: DispatchQueue?) throws {}
         func startCapture() async throws {}
         func stopCapture() async throws {
+            await onStopping()
             onStop()
             lock.withLock { _isStopped = true }
         }
@@ -144,19 +151,51 @@ struct RecordingServicePauseTests {
         }
     }
 
-    /// Collects every snapshot one subscription to the service's events receives.
+    /// Stands in for the sleep between a pause's checks for the first microphone audio. Each sleep
+    /// lasts 1 ms unless `holdsSleeps` is set, in which case it waits for `ticker`. A wait that
+    /// never ends records an issue, so a test that pauses before any microphone audio fails
+    /// instead of hanging.
+    private final class PauseWait: @unchecked Sendable {
+        let ticker = Ticker()
+        private let lock = NSLock()
+        private var _holdsSleeps = false
+        private var sleeps = 0
+        var holdsSleeps: Bool {
+            get { lock.withLock { _holdsSleeps } }
+            set { lock.withLock { _holdsSleeps = newValue } }
+        }
+
+        func sleep(_ duration: Duration) async throws {
+            if holdsSleeps { return try await ticker.sleep(duration) }
+            let count = lock.withLock { sleeps += 1; return sleeps }
+            if count > 3_000 {
+                Issue.record("A pause waited for microphone audio that never came")
+                throw CancellationError()
+            }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    /// Collects every event one subscription to the service's events receives.
     private final class SnapshotRecorder: @unchecked Sendable {
         private let lock = NSLock()
-        private var _snapshots: [RecordingSnapshot] = []
+        private var _events: [RecordingEvent] = []
         private var task: Task<Void, Never>?
-        var snapshots: [RecordingSnapshot] { lock.withLock { _snapshots } }
+        var events: [RecordingEvent] { lock.withLock { _events } }
+        var snapshots: [RecordingSnapshot] {
+            events.compactMap { if case .snapshot(let snapshot) = $0 { snapshot } else { nil } }
+        }
+        var endings: [RecordingEnding] {
+            events.compactMap { if case .ending(let ending) = $0 { ending } else { nil } }
+        }
         var phases: [RecordingPhase] { snapshots.map(\.phase) }
 
-        init(_ events: AsyncStream<RecordingEvent>) {
+        /// `onEnding` runs as each ending is received, before the next event is read.
+        init(_ events: AsyncStream<RecordingEvent>, onEnding: (@Sendable (RecordingEnding) -> Void)? = nil) {
             task = Task { [weak self] in
                 for await event in events {
-                    guard case .snapshot(let snapshot) = event else { continue }
-                    self?.lock.withLock { self?._snapshots.append(snapshot) }
+                    if case .ending(let ending) = event { onEnding?(ending) }
+                    self?.lock.withLock { self?._events.append(event) }
                 }
             }
         }
@@ -195,6 +234,7 @@ struct RecordingServicePauseTests {
         func start(_ start: RecordingService.CaptureSessionStart) async throws {
             await suspender.checkpoint(.captureStart)
             let stream = StubStream(
+                onStopping: { [suspender] in await suspender.checkpoint(.streamStop) },
                 onStop: { [weak self] in
                     guard let self else { return }
                     self.lock.withLock { self._onStop }?()
@@ -255,6 +295,8 @@ struct RecordingServicePauseTests {
         let hardware: FakeHardware
         let suspender: Suspender
         let ticker: Ticker
+        let pauseWait: PauseWait
+        let finalizer: RecordingFinalizer
         let audio = AsyncStream<LiveAudioChunk>.makeStream()
         let liveClock = LiveCaptureClock()
 
@@ -332,7 +374,10 @@ struct RecordingServicePauseTests {
         func remove() { try? FileManager.default.removeItem(at: workspace.rootURL) }
     }
 
-    private func makeFixture(permissionError: RecordingError? = nil) async throws -> Fixture {
+    private func makeFixture(
+        permissionError: RecordingError? = nil,
+        mixdown: any RecordingMixdownCoordinating = NoMixdown()
+    ) async throws -> Fixture {
         let workspace = Workspace(
             rootURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         )
@@ -348,13 +393,15 @@ struct RecordingServicePauseTests {
         let captures = Captures(suspender: suspender)
         let hardware = FakeHardware()
         let ticker = Ticker()
-        let settings = await MainActor.run { AppAudioSettings() }
+        let pauseWait = PauseWait()
+        let finalizer = RecordingFinalizer(mixdownCoordinator: mixdown, screenVideoMuxer: NoMux())
         let service = RecordingService(
             workspaceService: workspaceService,
             modelContainer: container,
             hardware: hardware,
-            mixdownCoordinator: NoMixdown(),
+            mixdownCoordinator: mixdown,
             screenVideoMuxer: NoMux(),
+            finalizer: finalizer,
             permissionChecker: { () async throws(RecordingError) in
                 if let permissionError { throw permissionError }
             },
@@ -363,11 +410,12 @@ struct RecordingServicePauseTests {
             now: { time.date },
             hostNow: { time.host },
             captureSessionStarter: { try await captures.start($0) },
-            snapshotSleep: { try await ticker.sleep($0) }
+            snapshotSleep: { try await ticker.sleep($0) },
+            pauseWaitSleep: { try await pauseWait.sleep($0) }
         )
         return Fixture(
             service: service, container: container, workspace: workspace, time: time, captures: captures,
-            hardware: hardware, suspender: suspender, ticker: ticker
+            hardware: hardware, suspender: suspender, ticker: ticker, pauseWait: pauseWait, finalizer: finalizer
         )
     }
 
@@ -385,11 +433,12 @@ struct RecordingServicePauseTests {
         #expect(await fixture.service.captureArrivalCounts().app == nil)
         #expect(await fixture.service.restartAudioCaptureInPlace())
         #expect(fixture.captures.unified.last?.hasAppSource == false)
-        #expect(await fixture.service.pauseRecording())
+        await fixture.service.pause()
+        #expect(await fixture.service.isPaused())
         try fixture.sendMic(Self.paused)
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         try fixture.sendMic(Self.after)
-        #expect(await fixture.service.stopRecording() == id)
+        #expect(await fixture.service.stop() == id)
         let saved = try fixture.session(id)
         #expect(saved.appAudioURL == nil)
         #expect(try samples(saved.micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
@@ -412,13 +461,14 @@ struct RecordingServicePauseTests {
         await fixture.service.simulateHardwareChangeForTesting()
         fixture.time.advance(ms: 1_000)
         try fixture.sendMic(Self.after)
-        #expect(await fixture.service.pauseRecording())
+        await fixture.service.pause()
+        #expect(await fixture.service.isPaused())
         try fixture.sendMic(Self.paused)
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         fixture.hardware.plug("device-b", id: 4)
         await fixture.service.simulateHardwareChangeForTesting()
         try fixture.sendMic(Self.before)
-        #expect(await fixture.service.stopRecording() == id)
+        #expect(await fixture.service.stop() == id)
 
         let chunks = await fixture.chunks()
         #expect(sequence(chunks, .mic) == ["audio", "audio", "1", "audio"])
@@ -442,7 +492,7 @@ struct RecordingServicePauseTests {
         #expect(fixture.captures.unified.count == 2)
         #expect(fixture.captures.unified.allSatisfy { !$0.hasAppSource })
         try fixture.sendMic(Self.before)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
         #expect(try fixture.session(id).appAudioURL == nil)
     }
 
@@ -462,7 +512,7 @@ struct RecordingServicePauseTests {
         fixture.hardware.plug("device-b", id: 4)
         await fixture.service.simulateHardwareChangeForTesting()
         #expect(fixture.captures.unified.last?.currentMicDeviceUID == "device-b")
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     enum StartFailure: CaseIterable, Sendable { case streamRefused, screenPermissionDenied, microphonePermissionDenied, noUsableMic }
@@ -517,27 +567,37 @@ struct RecordingServicePauseTests {
     // MARK: - State
 
     @Test
-    func pauseAndResumeAreASubStateOfRecording() async throws {
+    func pauseAndResumeAreASubStateOfRecordingAndCommandsThatDoNotApplyDoNothing() async throws {
         let fixture = try await makeFixture()
         defer { fixture.remove() }
-        #expect(await fixture.service.pauseRecording() == false)
-        #expect(await fixture.service.resumeRecording() == false)
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        await fixture.service.pause()
+        try await fixture.service.resume()
+        #expect(await fixture.service.stop() == nil)
         #expect(await fixture.service.isPaused() == false)
 
-        _ = try await fixture.start()
-        #expect(await fixture.service.resumeRecording())
-        #expect(await fixture.service.pauseRecording())
-        #expect(await fixture.service.pauseRecording())
+        let id = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        try await fixture.service.resume()
+        #expect(await fixture.service.isPaused() == false)
+        await fixture.service.pause()
+        await fixture.service.pause()
         #expect(await fixture.service.isPaused())
         #expect(await fixture.service.isRecording())
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         #expect(await fixture.service.isPaused() == false)
 
-        #expect(await fixture.service.pauseRecording())
-        _ = await fixture.service.stopRecording()
+        await fixture.service.pause()
+        #expect(await fixture.service.stop() == id)
         #expect(await fixture.service.isPaused() == false)
-        #expect(await fixture.service.pauseRecording() == false)
-        #expect(await fixture.service.resumeRecording() == false)
+        await fixture.service.pause()
+        try await fixture.service.resume()
+        #expect(await fixture.service.stop() == nil)
+        #expect(await fixture.service.isPaused() == false)
+
+        #expect(await eventually { recorder.phases.last == .idle && recorder.phases.count > 1 })
+        #expect(recorder.phases.filter { $0 != .idle } == [.starting, .recording, .paused, .recording, .paused, .stopping])
+        #expect(recorder.endings == [RecordingEnding(sessionID: id, reason: .requested)])
     }
 
     @Test
@@ -545,13 +605,14 @@ struct RecordingServicePauseTests {
         let fixture = try await makeFixture()
         defer { fixture.remove() }
         _ = try await fixture.start()
-        _ = await fixture.service.pauseRecording()
-        _ = await fixture.service.stopRecording()
+        try fixture.sendMic(Self.before)
+        await fixture.service.pause()
+        _ = await fixture.service.stop()
 
         _ = try await fixture.start()
         #expect(await fixture.service.isPaused() == false)
         try fixture.sendMic(Self.before)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1))
     }
 
@@ -572,13 +633,13 @@ struct RecordingServicePauseTests {
         }
         #expect(await fixture.service.audioLevel() > 0)
 
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         try send(Self.paused)
         let levels = await fixture.service.audioLevels()
         #expect(levels.mic == 0)
         #expect(levels.app == 0)
         #expect(await fixture.service.audioLevel() == 0)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     // MARK: - Capture paths
@@ -590,7 +651,7 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start(appProcessID: 1)
         let original = try #require(fixture.captures.unified.last)
         try fixture.sendUnified(Self.before, to: original)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         try fixture.sendUnified(Self.paused, to: original)
 
         #expect(await fixture.service.restartAudioCaptureInPlace())
@@ -598,13 +659,13 @@ struct RecordingServicePauseTests {
         #expect(replacement !== original)
         #expect(await fixture.service.isPaused())
         try fixture.sendUnified(Self.paused, to: replacement)
-        _ = await fixture.service.resumeRecording()
+        try? await fixture.service.resume()
         try fixture.sendUnified(Self.after, to: replacement)
         let counts = await fixture.service.captureArrivalCounts()
         #expect(counts.mic == 4)
         #expect(counts.app == 4)
 
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         let session = try fixture.session(id)
         let expected = run(Self.before, 1) + run(Self.after, 1)
         for path in [session.micAudioURL, try #require(session.appAudioURL)] {
@@ -624,12 +685,15 @@ struct RecordingServicePauseTests {
         defer { fixture.remove() }
         _ = try await fixture.start(appProcessID: 1)
         let session = try #require(fixture.captures.unified.last)
+        let appStartedAt = fixture.time.host
+        try fixture.sendUnifiedAppOnly(Self.before, to: session)
+        await fixture.service.noteStartCheckPassedOnAppAudioAlone()
         let pausedAt = fixture.time.host
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
+        #expect(await fixture.service.isPaused())
         try fixture.sendUnified(Self.paused, to: session)
         fixture.time.advance(ms: 480)
-        _ = await fixture.service.resumeRecording()
-        #expect(fixture.liveClock.anchor == nil)
+        try await fixture.service.resume()
         try fixture.sendUnified(Self.after, to: session)
 
         let deadline = Date().addingTimeInterval(5)
@@ -641,9 +705,9 @@ struct RecordingServicePauseTests {
         }
         let times = await fixture.service.capturedHostTimes()
         #expect(times.mic == pausedAt)
-        #expect(times.app == pausedAt)
-        #expect(fixture.liveClock.anchor == pausedAt)
-        _ = await fixture.service.stopRecording()
+        #expect(times.app == appStartedAt)
+        #expect(fixture.liveClock.anchor == appStartedAt)
+        _ = await fixture.service.stop()
     }
 
     // MARK: - Stop
@@ -656,7 +720,7 @@ struct RecordingServicePauseTests {
         let session = try #require(fixture.captures.unified.last)
         try fixture.sendUnified(Self.before, to: session)
         if whilePaused {
-            _ = await fixture.service.pauseRecording()
+            await fixture.service.pause()
             try fixture.sendUnified(Self.paused, to: session)
         }
         // Captured from 10 ms before the stop to 10 ms after it.
@@ -678,7 +742,7 @@ struct RecordingServicePauseTests {
             }
         }
 
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         let saved = try fixture.session(id)
         let expected = [Float](repeating: Self.before, count: whilePaused ? 960 : 1_440)
         #expect(try samples(saved.micAudioURL) == expected)
@@ -697,11 +761,11 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start()
         try fixture.sendMic(Self.before)
         fixture.time.advance(ms: 9_980)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         fixture.time.advance(ms: 60_000)
-        _ = await fixture.service.resumeRecording()
+        try? await fixture.service.resume()
         fixture.time.advance(ms: 5_000)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         #expect(abs(try fixture.session(id).duration - 15) < 0.001)
     }
 
@@ -712,12 +776,12 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start(appProcessID: 1)
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
         fixture.time.advance(ms: 9_980)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         fixture.time.advance(ms: 60_000)
         // Teardown takes time; it belongs to neither the recording nor the pause.
         let time = fixture.time
         fixture.captures.setOnStop { time.advance(ms: 3_000) }
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         #expect(abs(try fixture.session(id).duration - 10) < 0.001)
     }
 
@@ -731,9 +795,9 @@ struct RecordingServicePauseTests {
         while (await fixture.service.captureFrameCounts().mic ?? 0) < 96_000, Date() < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         fixture.time.advance(ms: 600_000)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         let session = try fixture.session(id)
         #expect(session.partiallyCoveredSources == nil)
         #expect(abs(session.duration - 2) < 0.001)
@@ -746,9 +810,9 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start()
         try fixture.sendMic(Self.before)
         fixture.time.advance(ms: 60_000)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         fixture.time.advance(ms: 600_000)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         #expect(try fixture.session(id).partiallyCoveredSources == ["mic"])
     }
 
@@ -800,7 +864,7 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start(appProcessID: 1)
         let session = try #require(fixture.captures.unified.last)
         try fixture.sendUnified(Self.before, to: session)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         // Only the microphone keeps delivering.
         session.micHandler.processSampleBufferForTesting(
             try CaptureAudioGateTests.makeSampleBuffer(fixture.value20ms(Self.paused), sampleRate: 48_000, hostTime: fixture.time.host)
@@ -809,10 +873,10 @@ struct RecordingServicePauseTests {
         #expect(await live.waitForMarkers(.mic, count: 1) == [1])
         #expect(live.markers(.app).isEmpty)
 
-        _ = await fixture.service.resumeRecording()
+        try? await fixture.service.resume()
         #expect(await live.waitForMarkers(.app, count: 1) == [1])
         try fixture.sendUnified(Self.after, to: session)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
         let events = await live.finished()
         #expect(sequence(events, .mic) == ["audio", "1", "audio"])
         #expect(sequence(events, .app) == ["audio", "1", "audio"])
@@ -825,8 +889,8 @@ struct RecordingServicePauseTests {
         let live = LiveEvents(fixture.audio.stream)
         _ = try await fixture.start(appProcessID: 1)
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
-        _ = await fixture.service.pauseRecording()
-        _ = await fixture.service.stopRecording()
+        await fixture.service.pause()
+        _ = await fixture.service.stop()
         let events = await live.finished()
         #expect(sequence(events, .mic) == ["audio", "1"])
         #expect(sequence(events, .app) == ["audio", "1"])
@@ -839,15 +903,15 @@ struct RecordingServicePauseTests {
         let live = LiveEvents(fixture.audio.stream)
         _ = try await fixture.start(appProcessID: 1)
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         #expect(await fixture.service.restartAudioCaptureInPlace())
         #expect(await live.waitForMarkers(.mic, count: 1) == [1])
         #expect(await live.waitForMarkers(.app, count: 1) == [1])
 
         try fixture.sendUnified(Self.paused, to: try #require(fixture.captures.unified.last))
-        _ = await fixture.service.resumeRecording()
+        try? await fixture.service.resume()
         try fixture.sendUnified(Self.after, to: try #require(fixture.captures.unified.last))
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
         let events = await live.finished()
         #expect(sequence(events, .mic) == ["audio", "1", "audio"])
         #expect(sequence(events, .app) == ["audio", "1", "audio"])
@@ -864,14 +928,14 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start(appProcessID: source.pid, recovery: recovery)
         let original = try #require(fixture.captures.unified.last)
         try fixture.sendUnified(Self.before, to: original)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         original.handleStreamStoppedForTesting(StubFailure())
 
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         #expect(fixture.captures.unified.count == 2)
         let replacement = try #require(fixture.captures.unified.last)
         try fixture.sendUnified(Self.after, to: replacement)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         let session = try fixture.session(id)
         let expected = run(Self.before, 1) + run(Self.after, 1)
         #expect(try samples(session.micAudioURL) == expected)
@@ -885,12 +949,12 @@ struct RecordingServicePauseTests {
         defer { fixture.remove() }
         _ = try await fixture.start(appProcessID: source.pid)
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         fixture.time.advance(ms: Self.stallThresholdMs)
 
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         #expect(fixture.captures.unified.count == 2)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     @Test
@@ -904,12 +968,12 @@ struct RecordingServicePauseTests {
             try CaptureAudioGateTests.makeSampleBuffer(fixture.value20ms(Self.before), sampleRate: 48_000, hostTime: fixture.time.host)
         )
         fixture.time.advance(ms: 20)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         original.handleStreamStoppedForTesting(StubFailure())
 
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         try fixture.sendUnified(Self.after, to: try #require(fixture.captures.unified.last))
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         let session = try fixture.session(id)
         #expect(try samples(session.micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
         #expect(try samples(session.appAudioURL) == run(Self.after, 1))
@@ -922,15 +986,15 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start(appProcessID: 1)
         let session = try #require(fixture.captures.unified.last)
         try fixture.sendUnified(Self.before, to: session)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         fixture.time.advance(ms: Self.stallThresholdMs)
         session.micHandler.processSampleBufferForTesting(
             try CaptureAudioGateTests.makeSampleBuffer(fixture.value20ms(Self.paused), sampleRate: 48_000, hostTime: fixture.time.host)
         )
 
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         #expect(fixture.captures.unified.count == 1)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     // MARK: - Failed resume
@@ -942,15 +1006,15 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start(appProcessID: source.pid)
         let original = try #require(fixture.captures.unified.last)
         try fixture.sendUnified(Self.before, to: original)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         original.handleStreamStoppedForTesting(StubFailure())
         fixture.captures.failStarts(1)
 
-        #expect(await fixture.service.resumeRecording() == false)
+        await #expect(throws: RecordingResumeError.captureNotRestarted) { try await fixture.service.resume() }
         #expect(await fixture.service.isPaused())
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         try fixture.sendUnified(Self.after, to: try #require(fixture.captures.unified.last))
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
 
@@ -979,7 +1043,7 @@ struct RecordingServicePauseTests {
             await fixture.service.retargetMic(desiredDeviceUID: "device-b")
         }
         if paused {
-            _ = await fixture.service.pauseRecording()
+            await fixture.service.pause()
             try fixture.sendUnified(Self.paused, to: try #require(fixture.captures.unified.last))
         }
     }
@@ -1004,7 +1068,7 @@ struct RecordingServicePauseTests {
             case .unifiedRetarget: await service.retargetMic(desiredDeviceUID: "device-b")
             case .unifiedHardwareChange, .unifiedRemoval, .unifiedReturn: await service.simulateHardwareChangeForTesting()
             case .restartInPlace: _ = await service.restartAudioCaptureInPlace()
-            case .unifiedResume: _ = await service.resumeRecording()
+            case .unifiedResume: try? await service.resume()
             }
         }
     }
@@ -1024,9 +1088,9 @@ struct RecordingServicePauseTests {
         let service = fixture.service
         let interleaved = Task { () -> UUID? in
             switch interleaving {
-            case .pause: _ = await service.pauseRecording()
-            case .resume: _ = await service.resumeRecording()
-            case .stop: return await service.stopRecording()
+            case .pause: await service.pause()
+            case .resume: try? await service.resume()
+            case .stop: return await service.stop()
             }
             return nil
         }
@@ -1053,10 +1117,10 @@ struct RecordingServicePauseTests {
             if [.unifiedRemoval, .unifiedReturn].contains(operation) { #expect(fixture.captures.unified.count == 1) }
             if interleaving == .pause {
                 try fixture.sendUnified(Self.paused, to: try #require(fixture.captures.unified.last))
-                _ = await fixture.service.resumeRecording()
+                try? await fixture.service.resume()
             }
             try fixture.sendUnified(Self.after, to: try #require(fixture.captures.unified.last))
-            let id = try #require(await fixture.service.stopRecording())
+            let id = try #require(await fixture.service.stop())
             let session = try fixture.session(id)
             let expected = run(Self.before, 1) + run(Self.after, 1)
             #expect(try samples(session.micAudioURL) == expected)
@@ -1083,7 +1147,7 @@ struct RecordingServicePauseTests {
         await second.value
 
         #expect(fixture.captures.unified.last?.currentMicDeviceUID == "device-c")
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test(arguments: Source.allCases)
@@ -1103,7 +1167,7 @@ struct RecordingServicePauseTests {
         #expect(await first.value)
         #expect(await second.value)
         #expect(fixture.captures.unified.count == 2)
-        let id = try #require(await service.stopRecording())
+        let id = try #require(await service.stop())
         #expect(try fixture.session(id).captureInterruptionCount == 1)
     }
 
@@ -1124,11 +1188,11 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start(appProcessID: source.pid)
         let original = try #require(fixture.captures.unified.last)
         try fixture.sendUnified(Self.before, to: original)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         original.handleStreamStoppedForTesting(StubFailure())
         await waitForStreamFailures(1, on: fixture.service)
 
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         let afterResume = await fixture.service.captureHealthSnapshot()
         #expect(afterResume.streamFailureCount == 1)
         #expect(afterResume.handledStreamFailureCount == 1)
@@ -1139,7 +1203,7 @@ struct RecordingServicePauseTests {
         let later = await fixture.service.captureHealthSnapshot()
         #expect(later.handledStreamFailureCount == 1)
         #expect(await fixture.service.consumePendingError() != nil)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     @Test(arguments: Source.allCases)
@@ -1151,9 +1215,9 @@ struct RecordingServicePauseTests {
         await waitForStreamFailures(1, on: fixture.service)
 
         // Not paused: the resume changes nothing and handles nothing.
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         #expect(await fixture.service.captureHealthSnapshot().handledStreamFailureCount == 0)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     // MARK: - Microphone removed and returned
@@ -1178,7 +1242,7 @@ struct RecordingServicePauseTests {
         try fixture.sendUnified(Self.before, to: session)
 
         #expect(fixture.captures.unified.count == 1)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         let expected = run(Self.before, 1) + run(Self.after, 1) + run(Self.before, 1)
         #expect(try samples(fixture.session(id).micAudioURL) == expected)
         if source == .micAndApp { #expect(try samples(fixture.session(id).appAudioURL) == expected) }
@@ -1201,7 +1265,7 @@ struct RecordingServicePauseTests {
         #expect(session.currentMicDeviceUID == "device-b")
         await fixture.service.simulateHardwareChangeForTesting()
         #expect(fixture.captures.updatedMicDeviceUIDs == [nil, "device-b"])
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     @Test(arguments: Source.allCases)
@@ -1225,7 +1289,7 @@ struct RecordingServicePauseTests {
         await fixture.service.simulateHardwareChangeForTesting()
         let afterReturn = try #require(await fixture.service.captureHealthSnapshot().lastMicTransition)
         #expect(afterReturn.number > afterRemoval.number)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     /// Polls `condition` for up to 5 s.
@@ -1257,7 +1321,7 @@ struct RecordingServicePauseTests {
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
 
         #expect(fixture.captures.updatedMicDeviceUIDs.isEmpty)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         let expected = run(Self.before, 1) + run(Self.after, 1) + run(Self.before, 1)
         #expect(try samples(fixture.session(id).micAudioURL) == expected)
     }
@@ -1335,7 +1399,7 @@ struct RecordingServicePauseTests {
         #expect(await fixture.service.micCaptureTarget() == MicCaptureTarget(deviceUID: device))
         #expect(fixture.captures.liveSessionCount == 1)
         try fixture.sendUnified(Self.after, to: session)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         let expected = run(Self.before, 1) + run(Self.after, 1)
         #expect(try samples(fixture.session(id).micAudioURL) == expected)
         if source == .micAndApp { #expect(try samples(fixture.session(id).appAudioURL) == expected) }
@@ -1359,7 +1423,7 @@ struct RecordingServicePauseTests {
         // The stream is on the default, which was no longer the target when its update finished.
         #expect(fixture.captures.updatedMicDeviceUIDs == [nil])
         #expect(await fixture.service.micCaptureTarget()?.deviceUID == "device-b")
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     // MARK: Pause
@@ -1377,7 +1441,7 @@ struct RecordingServicePauseTests {
 
         }
         try send(Self.before)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         try send(Self.paused)
 
         fixture.hardware.unplug("device-b")
@@ -1388,9 +1452,9 @@ struct RecordingServicePauseTests {
         #expect(await fixture.service.isPaused())
         try send(Self.paused)
 
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         try send(Self.after)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
 
@@ -1401,25 +1465,26 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start(
             appProcessID: source.pid, micDeviceID: 2, preferredMic: "device-b"
         )
-        _ = await fixture.service.pauseRecording()
+        try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
+        await fixture.service.pause()
         let service = fixture.service
         fixture.hardware.unplug("device-b")
         fixture.suspender.arm(.streamUpdate)
         let removal = Task { await service.simulateHardwareChangeForTesting() }
         #expect(await fixture.suspender.waitUntilHolding())
 
-        let resume = Task { await service.resumeRecording() }
+        let resume = Task { try await service.resume() }
         try await Task.sleep(for: .milliseconds(50))
         #expect(await service.isPaused())
         fixture.suspender.release()
-        #expect(await resume.value)
+        try await resume.value
         await removal.value
 
         #expect(await service.isPaused() == false)
 
             #expect(fixture.captures.unified.last?.currentMicDeviceUID == nil)
 
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test(arguments: Source.allCases)
@@ -1428,12 +1493,12 @@ struct RecordingServicePauseTests {
         defer { fixture.remove() }
         _ = try await fixture.start(appProcessID: source.pid, micDeviceID: 2, preferredMic: "device-b")
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         try #require(fixture.captures.unified.last).handleStreamStoppedForTesting(StubFailure())
         let service = fixture.service
 
         fixture.suspender.arm([.captureStart, .streamUpdate])
-        let resume = Task { await service.resumeRecording() }
+        let resume = Task { try await service.resume() }
         #expect(await fixture.suspender.waitUntilHolding())
         fixture.hardware.unplug("device-b")
         let removal = Task { await service.simulateHardwareChangeForTesting() }
@@ -1444,7 +1509,7 @@ struct RecordingServicePauseTests {
         try await Task.sleep(for: .milliseconds(50))
         #expect(await service.isPaused())
         fixture.suspender.release()
-        #expect(await resume.value)
+        try await resume.value
 
         // The replacement started on device-b; the removal queued behind it moved it before the
         // resume returned.
@@ -1452,7 +1517,7 @@ struct RecordingServicePauseTests {
         #expect(session.currentMicDeviceUID == nil)
         await removal.value
         try fixture.sendUnified(Self.after, to: session)
-        let id = try #require(await service.stopRecording())
+        let id = try #require(await service.stop())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
 
@@ -1462,7 +1527,7 @@ struct RecordingServicePauseTests {
         defer { fixture.remove() }
         _ = try await fixture.start(appProcessID: source.pid, micDeviceID: 2, preferredMic: "device-b")
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
 
         fixture.captures.failUpdates(1)
         fixture.hardware.unplug("device-b")
@@ -1470,14 +1535,14 @@ struct RecordingServicePauseTests {
         #expect(fixture.captures.unified.last?.currentMicDeviceUID == "device-b")
 
         fixture.captures.failStarts(1)
-        #expect(await fixture.service.resumeRecording() == false)
+        await #expect(throws: RecordingResumeError.captureNotRestarted) { try await fixture.service.resume() }
         #expect(await fixture.service.isPaused())
 
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         let session = try #require(fixture.captures.unified.last)
         #expect(session.currentMicDeviceUID == nil)
         try fixture.sendUnified(Self.after, to: session)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
 
@@ -1496,7 +1561,7 @@ struct RecordingServicePauseTests {
 
         #expect(fixture.captures.updatedMicDeviceUIDs == [nil])
         #expect(await fixture.service.micCaptureTarget() == MicCaptureTarget(deviceUID: nil))
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     @Test(arguments: Source.allCases)
@@ -1504,7 +1569,7 @@ struct RecordingServicePauseTests {
         let fixture = try await makeFixture()
         defer { fixture.remove() }
         _ = try await fixture.start(appProcessID: source.pid, micDeviceID: 2, preferredMic: "device-b")
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
         fixture.hardware.unplug("device-b")
         await fixture.service.simulateHardwareChangeForTesting()
         #expect(fixture.captures.updatedMicDeviceUIDs.isEmpty)
@@ -1530,7 +1595,7 @@ struct RecordingServicePauseTests {
         #expect(await fixture.service.isRecording())
         #expect(fixture.captures.unified.count == 1)
         await fixture.waitForAppFrames(1_920)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1))
         #expect(try samples(fixture.session(id).appAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
@@ -1556,7 +1621,7 @@ struct RecordingServicePauseTests {
         let session = try #require(fixture.captures.unified.last)
         #expect(session.currentMicDeviceUID == nil)
         try fixture.sendUnified(Self.after, to: session)
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
 
@@ -1578,7 +1643,7 @@ struct RecordingServicePauseTests {
         try #require(fixture.captures.unified.last).handleStreamStoppedForTesting(StubFailure())
         await waitForStreamFailures(1, on: fixture.service)
         #expect(await fixture.service.captureHealthSnapshot().streamFailureCount == 1)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     @Test
@@ -1587,13 +1652,13 @@ struct RecordingServicePauseTests {
         defer { fixture.remove() }
         _ = try await fixture.start(appProcessID: 1, )
         let previousUnified = fixture.captures.unified.last
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
         _ = try await fixture.start(appProcessID: 1, )
 
         previousUnified?.handleStreamStoppedForTesting(StubFailure())
         try await Task.sleep(for: .milliseconds(50))
         #expect(await fixture.service.captureHealthSnapshot().streamFailureCount == 0)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     // MARK: Sample rate across a switch
@@ -1613,7 +1678,7 @@ struct RecordingServicePauseTests {
         await fixture.service.simulateHardwareChangeForTesting()
         for _ in 0..<10 { try send(Self.after, rate: 24_000) }
 
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
         let written = try samples(fixture.session(id).micAudioURL)
         #expect(Array(written.prefix(9_600)) == run(Self.before, 10))
         let rest = written.dropFirst(9_600)
@@ -1653,7 +1718,7 @@ struct RecordingServicePauseTests {
         fixture.hardware.plug("device-b", id: 4)
         await service.simulateHardwareChangeForTesting()
         #expect(await service.micCaptureTarget() == MicCaptureTarget(deviceUID: "device-b"))
-        _ = await service.stopRecording()
+        _ = await service.stop()
         #expect(await service.micCaptureTarget() == nil)
     }
 
@@ -1675,7 +1740,7 @@ struct RecordingServicePauseTests {
             await service.capturedMicrophone()
                 == .capturing(CapturedMicDevice(uid: "device-b", name: "Name of device-b", isSystemDefault: false))
         })
-        _ = await service.stopRecording()
+        _ = await service.stop()
         #expect(await service.capturedMicrophone() == nil)
     }
 
@@ -1693,7 +1758,7 @@ struct RecordingServicePauseTests {
         #expect(await service.capturedMicrophone() == .switching)
         fixture.suspender.release()
         await removal.value
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test(arguments: Source.allCases)
@@ -1713,7 +1778,7 @@ struct RecordingServicePauseTests {
 
         #expect(fixture.captures.updatedMicDeviceUIDs.isEmpty)
         #expect(await service.capturedMicrophone() == deviceB)
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test(arguments: Source.allCases)
@@ -1739,7 +1804,7 @@ struct RecordingServicePauseTests {
         // The stream is on the default, an update no longer current when it finished (requirement 8).
         #expect(fixture.captures.updatedMicDeviceUIDs == [nil])
         #expect(await service.capturedMicrophone() == .switching)
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     private static let capturingB = CapturedMicrophone.capturing(
@@ -1775,7 +1840,7 @@ struct RecordingServicePauseTests {
         #expect(await service.capturedMicrophone() == .switching)
         try send(Self.before)
         #expect(await eventually { await service.capturedMicrophone() == Self.capturingB })
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test(arguments: Source.allCases)
@@ -1792,7 +1857,7 @@ struct RecordingServicePauseTests {
         try send(Self.before)
         #expect(await eventually { await service.capturedMicrophone() == Self.capturingB })
 
-        _ = await service.pauseRecording()
+        await service.pause()
         fixture.hardware.unplug("device-b")
         await service.simulateHardwareChangeForTesting()
         #expect(await service.capturedMicrophone() == Self.capturingB)
@@ -1800,10 +1865,10 @@ struct RecordingServicePauseTests {
         try await Task.sleep(for: .milliseconds(50))
         #expect(await service.capturedMicrophone() == Self.capturingB)
 
-        #expect(await service.resumeRecording())
+        try await service.resume()
         try send(Self.after)
         #expect(await eventually { await service.capturedMicrophone() == Self.capturingDefaultA })
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test
@@ -1814,13 +1879,16 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start(micDeviceID: 2, preferredMic: "device-b")
         try fixture.sendMic(Self.before)
         #expect(await eventually { await service.capturedMicrophone() == Self.capturingB })
-        _ = await service.stopRecording()
+        _ = await service.stop()
 
-        _ = try await fixture.start(micDeviceID: 3, preferredMic: "device-c")
-        _ = await service.pauseRecording()
+        _ = try await fixture.start(appProcessID: 1, micDeviceID: 3, preferredMic: "device-c")
+        try fixture.sendUnifiedAppOnly(Self.before, to: try #require(fixture.captures.unified.last))
+        await service.noteStartCheckPassedOnAppAudioAlone()
+        await service.pause()
+        #expect(await service.isPaused())
 
         #expect(await service.capturedMicrophone() == .switching)
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     // MARK: - Dictation
@@ -1831,7 +1899,9 @@ struct RecordingServicePauseTests {
         let fixture = try await makeFixture()
         defer { fixture.remove() }
         _ = try await fixture.start()
-        #expect(await fixture.service.pauseRecording())
+        try fixture.sendMic(Self.before)
+        await fixture.service.pause()
+        #expect(await fixture.service.isPaused())
         let capture = CountingDictationCapture()
         let dictation = DictationService(recordingService: fixture.service, captureSession: capture, insertText: { _ in .insertedDirectly })
 
@@ -1839,7 +1909,7 @@ struct RecordingServicePauseTests {
 
         #expect(dictation.state == .idle)
         #expect(await capture.startCalls == 0)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     private actor CountingDictationCapture: DictationCapturing {
@@ -1873,11 +1943,14 @@ extension RecordingServicePauseTests {
         fixture.ticker.tick()
         #expect(await eventually { recorder.phases.count == 5 })
 
-        #expect(await fixture.service.pauseRecording())
+        try fixture.sendMic(Self.before)
+        await fixture.service.pause()
+
+        #expect(await fixture.service.isPaused())
         #expect(await eventually { recorder.phases.last == .paused })
-        #expect(await fixture.service.resumeRecording())
+        try await fixture.service.resume()
         #expect(await eventually { recorder.phases.last == .recording })
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
         #expect(await eventually { recorder.phases.suffix(2) == [.stopping, .idle] })
         #expect(recorder.phases == [.idle, .starting, .recording, .recording, .recording, .paused, .recording, .stopping, .idle])
 
@@ -1896,22 +1969,22 @@ extension RecordingServicePauseTests {
         _ = try await fixture.start()
         try fixture.sendMic(Self.before)
         fixture.time.advance(ms: 9_980)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         fixture.time.advance(ms: 60_000)
         #expect(await eventually { fixture.ticker.isSleeping })
         fixture.ticker.tick()
         #expect(await eventually { recorder.phases.suffix(2) == [.paused, .paused] })
         #expect(recorder.snapshots.suffix(2).map(\.elapsed) == [10, 10])
-        _ = await fixture.service.resumeRecording()
+        try? await fixture.service.resume()
         fixture.time.advance(ms: 5_000)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         fixture.time.advance(ms: 30_000)
-        _ = await fixture.service.resumeRecording()
+        try? await fixture.service.resume()
         fixture.time.advance(ms: 2_000)
         #expect(await eventually { fixture.ticker.isSleeping })
         fixture.ticker.tick()
         #expect(await eventually { recorder.snapshots.last?.elapsed == 17 })
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
 
         let saved = try fixture.session(id).duration
         #expect(abs(saved - 17) < 0.001)
@@ -1927,15 +2000,15 @@ extension RecordingServicePauseTests {
         _ = try await fixture.start(appProcessID: 1)
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
         fixture.time.advance(ms: 3_980)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         fixture.time.advance(ms: 20_000)
-        _ = await fixture.service.resumeRecording()
+        try? await fixture.service.resume()
         fixture.time.advance(ms: 6_000)
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         fixture.time.advance(ms: 60_000)
         let time = fixture.time
         fixture.captures.setOnStop { time.advance(ms: 3_000) }
-        let id = try #require(await fixture.service.stopRecording())
+        let id = try #require(await fixture.service.stop())
 
         let saved = try fixture.session(id).duration
         #expect(abs(saved - 10) < 0.001)
@@ -1961,16 +2034,16 @@ extension RecordingServicePauseTests {
         fixture.ticker.tick()
         #expect(await eventually { (recorder.snapshots.last?.levels.mic ?? 0) > 0 })
 
-        _ = await fixture.service.pauseRecording()
+        await fixture.service.pause()
         let paused = try #require(await eventually { recorder.phases.last == .paused } ? recorder.snapshots.last : nil)
         #expect(paused.levels == .silent)
         fixture.time.advance(ms: 4_000)
         let resumedAt = fixture.time.date
-        _ = await fixture.service.resumeRecording()
+        try? await fixture.service.resume()
         let resumed = try #require(await eventually { recorder.phases.last == .recording } ? recorder.snapshots.last : nil)
         #expect(resumed.startedAt == startedAt)
         #expect(resumed.lastResumedAt == resumedAt)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
         #expect(await eventually { recorder.snapshots.last == .idle })
     }
 
@@ -1997,7 +2070,353 @@ extension RecordingServicePauseTests {
         })
         fixture.suspender.release()
         await removal.value
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
         #expect(await eventually { recorder.snapshots.last?.capturedMicrophone == nil })
+    }
+}
+
+// MARK: - Commands and endings
+
+extension RecordingServicePauseTests {
+    /// Holds each finalization's mixdown until the test opens the gate, so the job stays scheduled.
+    private struct HeldMixdown: RecordingMixdownCoordinating {
+        let gate = AsyncGate()
+        func runMixdown(
+            sessionID _: UUID, micURL _: URL, appURL _: URL?, mixdownURL _: URL,
+            micStartHostTime _: HostNanoseconds, appStartHostTime _: HostNanoseconds?, timelineMixdown _: Bool
+        ) async -> Bool {
+            await gate.pass()
+            return false
+        }
+    }
+
+    /// What a subscriber found in the store and the finalizer when it received an ending.
+    private final class EndingObservation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _status: RecordingStatus?
+        private var _finalizing = false
+        var status: RecordingStatus? { lock.withLock { _status } }
+        var finalizing: Bool { lock.withLock { _finalizing } }
+        func record(status: RecordingStatus?, finalizing: Bool) {
+            lock.withLock { _status = status; _finalizing = finalizing }
+        }
+    }
+
+    @Test
+    func twoConcurrentStopsShareOneStopAndSendOneEnding() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let id = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        let service = fixture.service
+        fixture.suspender.arm(.streamStop)
+
+        let first = Task { await service.stop() }
+        #expect(await fixture.suspender.waitUntilHolding())
+        let second = Task { await service.stop() }
+        #expect(await eventually { await service.stopRecordingCallCountForTesting() == 2 })
+        fixture.suspender.release()
+
+        #expect(await first.value == id)
+        #expect(await second.value == id)
+        #expect(await eventually { recorder.phases.last == .idle })
+        #expect(recorder.endings == [RecordingEnding(sessionID: id, reason: .requested)])
+    }
+
+    @Test
+    func theEndingIsSentAfterTheSessionIsSavedAndItsFinalizationScheduled() async throws {
+        let mixdown = HeldMixdown()
+        let fixture = try await makeFixture(mixdown: mixdown)
+        defer { fixture.remove() }
+        let id = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        let container = fixture.container
+        let finalizer = fixture.finalizer
+        let observation = EndingObservation()
+        let recorder = SnapshotRecorder(await fixture.service.events()) { ending in
+            let session = ending.sessionID.flatMap { try? RecordingSession.fetch(id: $0, in: ModelContext(container)) }
+            observation.record(
+                status: session?.status,
+                finalizing: ending.sessionID.map { finalizer.isFinalizing(sessionID: $0) } ?? false
+            )
+        }
+        let service = fixture.service
+        fixture.suspender.arm(.streamStop)
+
+        let stop = Task { await service.stop() }
+        #expect(await fixture.suspender.waitUntilHolding())
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(recorder.endings.isEmpty)
+        fixture.suspender.release()
+
+        #expect(await stop.value == id)
+        #expect(await eventually { recorder.phases.last == .idle })
+        #expect(recorder.endings == [RecordingEnding(sessionID: id, reason: .requested)])
+        #expect(observation.status == .recorded)
+        #expect(observation.finalizing)
+        await mixdown.gate.open()
+    }
+
+    @Test
+    func aSubscriberThatFallsBehindStillReceivesTheEnding() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let events = await fixture.service.events()
+        let id = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        for _ in 0..<5 { fixture.ticker.tick(); await Task.yield() }
+        #expect(await fixture.service.stop() == id)
+
+        // The idle snapshot is the last event sent.
+        var received: [RecordingEvent] = []
+        for await event in events {
+            received.append(event)
+            if event == .snapshot(.idle) { break }
+        }
+        #expect(received.count == 3)
+        #expect(received.first.map { if case .snapshot(let snapshot) = $0 { snapshot.phase == .stopping } else { false } } == true)
+        #expect(received.dropFirst().first == .ending(RecordingEnding(sessionID: id, reason: .requested)))
+        #expect(received.last == .snapshot(.idle))
+    }
+}
+
+// MARK: - Pausing before the first microphone audio
+
+extension RecordingServicePauseTests {
+    @Test
+    func aPauseBeforeTheFirstMicrophoneAudioWaitsForItAndStartsWhenTheWaitEnds() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        fixture.pauseWait.holdsSleeps = true
+        let service = fixture.service
+
+        let pause = Task { await service.pause() }
+        #expect(await eventually { fixture.pauseWait.ticker.isSleeping })
+        #expect(await service.isPaused() == false)
+        fixture.pauseWait.ticker.tick()
+        #expect(await eventually { fixture.pauseWait.ticker.isSleeping })
+        #expect(await service.isPaused() == false)
+
+        try fixture.sendMic(Self.before)
+        fixture.time.advance(ms: 980)
+        #expect(await eventually { fixture.pauseWait.ticker.tick(); return await service.isPaused() })
+        await pause.value
+        fixture.time.advance(ms: 60_000)
+        let id = try #require(await service.stop())
+        #expect(abs(try fixture.session(id).duration - 1) < 0.001)
+    }
+
+    @Test
+    func twoPausesWhileWaitingShareOnePause() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        fixture.pauseWait.holdsSleeps = true
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        let service = fixture.service
+
+        let first = Task { await service.pause() }
+        let second = Task { await service.pause() }
+        #expect(await eventually { fixture.pauseWait.ticker.isSleeping })
+        try fixture.sendMic(Self.before)
+        #expect(await eventually { fixture.pauseWait.ticker.tick(); return await service.isPaused() })
+        await first.value
+        await second.value
+
+        #expect(await eventually { recorder.phases.last == .paused })
+        #expect(recorder.phases.filter { $0 == .paused }.count == 1)
+        _ = await service.stop()
+    }
+
+    @Test
+    func aResumeWhileAPauseWaitsCancelsThePauseAndALaterPauseWorks() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        fixture.pauseWait.holdsSleeps = true
+        let service = fixture.service
+        let cancelled = Task { await service.pause() }
+        #expect(await eventually { fixture.pauseWait.ticker.isSleeping })
+
+        try await service.resume()
+        await cancelled.value
+        try fixture.sendMic(Self.before)
+        fixture.pauseWait.ticker.tick()
+        #expect(await service.isPaused() == false)
+        #expect(await service.isRecording())
+
+        fixture.pauseWait.holdsSleeps = false
+        await service.pause()
+        #expect(await service.isPaused())
+        _ = await service.stop()
+    }
+
+    @Test
+    func aPauseRightAfterAResumeCancelledTheWaitPausesAgain() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        fixture.pauseWait.holdsSleeps = true
+        let service = fixture.service
+        let cancelled = Task { await service.pause() }
+        #expect(await eventually { fixture.pauseWait.ticker.isSleeping })
+        try fixture.sendMic(Self.before)
+        #expect(await eventually { (await service.captureFrameCounts().mic ?? 0) > 0 })
+
+        try await service.resume()
+        await service.pause()
+
+        #expect(await service.isPaused())
+        await cancelled.value
+        _ = await service.stop()
+    }
+
+    @Test
+    func aStopWhileAPauseWaitsCancelsThePauseAndStops() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        fixture.pauseWait.holdsSleeps = true
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        let service = fixture.service
+        let pause = Task { await service.pause() }
+        #expect(await eventually { fixture.pauseWait.ticker.isSleeping })
+
+        let stopped = await service.stop()
+        await pause.value
+
+        #expect(await service.isRecording() == false)
+        #expect(await eventually { recorder.phases.last == .idle })
+        #expect(!recorder.phases.contains(.paused))
+        #expect(recorder.endings == [RecordingEnding(sessionID: stopped, reason: .requested)])
+    }
+
+    @Test
+    func aStartCheckPassedOnAppAudioAloneLetsAPauseStartWithoutMicrophoneAudio() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.start(appProcessID: 1)
+        let session = try #require(fixture.captures.unified.last)
+        try fixture.sendUnifiedAppOnly(Self.before, to: session)
+        fixture.pauseWait.holdsSleeps = true
+
+        await fixture.service.noteStartCheckPassedOnAppAudioAlone()
+        await fixture.service.pause()
+
+        #expect(await fixture.service.isPaused())
+        #expect(fixture.pauseWait.ticker.requested.isEmpty)
+        _ = await fixture.service.stop()
+    }
+
+    @Test
+    func appAudioAloneDoesNotEndTheWaitBeforeTheStartCheck() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.start(appProcessID: 1)
+        let session = try #require(fixture.captures.unified.last)
+        try fixture.sendUnifiedAppOnly(Self.before, to: session)
+        await fixture.waitForAppFrames(960)
+        fixture.pauseWait.holdsSleeps = true
+        let service = fixture.service
+
+        let pause = Task { await service.pause() }
+        #expect(await eventually { fixture.pauseWait.ticker.isSleeping })
+        fixture.pauseWait.ticker.tick()
+        #expect(await eventually { fixture.pauseWait.ticker.isSleeping })
+        #expect(await service.isPaused() == false)
+
+        try fixture.sendUnified(Self.before, to: session)
+        #expect(await eventually { fixture.pauseWait.ticker.tick(); return await service.isPaused() })
+        await pause.value
+        _ = await service.stop()
+    }
+}
+
+// MARK: - Commands joining a resume
+
+extension RecordingServicePauseTests {
+    /// Starts a recording, pauses it after microphone audio, and kills its stream, so the next
+    /// resume restarts capture and can be held at the restart's capture start.
+    private func pausedWithDeadCapture(_ fixture: Fixture) async throws -> UUID {
+        let id = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        await fixture.service.pause()
+        try #require(fixture.captures.unified.last).handleStreamStoppedForTesting(StubFailure())
+        return id
+    }
+
+    @Test(arguments: [true, false])
+    func twoResumesShareOneResumeAndItsResult(restartFails: Bool) async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await pausedWithDeadCapture(fixture)
+        if restartFails { fixture.captures.failStarts(1) }
+        let service = fixture.service
+        fixture.suspender.arm(.captureStart)
+
+        let first = Task { try await service.resume() }
+        #expect(await fixture.suspender.waitUntilHolding())
+        let second = Task { try await service.resume() }
+        try await Task.sleep(for: .milliseconds(50))
+        fixture.suspender.release()
+
+        for resume in [first, second] {
+            if restartFails {
+                await #expect(throws: RecordingResumeError.captureNotRestarted) { try await resume.value }
+            } else {
+                try await resume.value
+            }
+        }
+        #expect(fixture.captures.unified.count == 2)
+        #expect(await service.isPaused() == restartFails)
+        _ = await service.stop()
+    }
+
+    @Test(arguments: [true, false])
+    func aPauseDuringAResumeWaitsForItThenPauses(restartFails: Bool) async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await pausedWithDeadCapture(fixture)
+        if restartFails { fixture.captures.failStarts(1) }
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        let service = fixture.service
+        fixture.suspender.arm(.captureStart)
+
+        let resume = Task { try await service.resume() }
+        #expect(await fixture.suspender.waitUntilHolding())
+        let pause = Task { await service.pause() }
+        try await Task.sleep(for: .milliseconds(50))
+        fixture.suspender.release()
+
+        _ = try? await resume.value
+        await pause.value
+        #expect(await service.isPaused())
+        #expect(await eventually { recorder.phases.last == .paused })
+        #expect(recorder.phases.filter { $0 != .paused } == (restartFails ? [] : [.recording]))
+        _ = await service.stop()
+    }
+
+    @Test
+    func aStopDuringAResumeWaitsForItThenStops() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let id = try await pausedWithDeadCapture(fixture)
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        let service = fixture.service
+        fixture.suspender.arm(.captureStart)
+
+        let resume = Task { try await service.resume() }
+        #expect(await fixture.suspender.waitUntilHolding())
+        let stop = Task { await service.stop() }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!recorder.phases.contains(.stopping))
+        fixture.suspender.release()
+
+        try await resume.value
+        #expect(await stop.value == id)
+        #expect(await eventually { recorder.phases.last == .idle })
+        #expect(recorder.phases == [.paused, .recording, .stopping, .idle])
     }
 }

@@ -56,10 +56,9 @@ final class CaptureCoordinator {
 
     /// Why a pause or resume did not happen.
     enum TransitionError: Error, Equatable {
-        /// No recording is running or paused: idle, starting, stopping, or it ended during a pause's wait.
+        /// No recording is running or paused: idle, starting, stopping, or a resume or stop ended
+        /// a pause's wait for the first microphone audio.
         case notRecording
-        /// A resume or stop cancelled the pause while it waited for the first microphone audio.
-        case cancelled
         /// Capture could not be restarted. The recording stays paused.
         case resumeFailed
     }
@@ -107,10 +106,6 @@ final class CaptureCoordinator {
     private var startedSession: CurrentSession?
     @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var startResult: Result<CaptureStart, StartError>?
-    @ObservationIgnored private var stopTask: Task<UUID?, Never>?
-    /// The pause in flight, including its wait for the first microphone audio.
-    @ObservationIgnored private var pauseTask: Task<Result<Void, TransitionError>, Never>?
-    @ObservationIgnored private var resumeTask: Task<Result<Void, TransitionError>, Never>?
 
     init(
         viewModel: NewSessionViewModel,
@@ -181,59 +176,25 @@ final class CaptureCoordinator {
     }
 
     /// Stops the recording under way, paused or not, and returns its session. A stop while
-    /// stopping joins that stop; a stop while starting cancels the start. A stop cancels a
-    /// pause waiting for microphone audio, and waits for a resume.
+    /// stopping joins that stop; a stop while starting cancels the start. The Recording service
+    /// cancels a pause waiting for microphone audio, and waits for a resume.
     func stop(context: ModelContext) async -> RecordingSession? {
-        if let stopTask {
-            return session(await stopTask.value, in: context)
-        }
-
         transition = .stopping
         let starting = startTask
         starting?.cancel()
-        let pausing = pauseTask
-        pausing?.cancel()
-        let resuming = resumeTask
-        let task = Task { [viewModel] in
-            _ = await pausing?.value
-            _ = await resuming?.value
-            let id = await viewModel.stopRecording(context: context)?.id
-            await starting?.value
-            return id
-        }
-        stopTask = task
-        let id = await task.value
-        stopTask = nil
-        transition = nil
+        let id = await viewModel.stopRecording(context: context)?.id
+        await starting?.value
+        if transition == .stopping { transition = nil }
         return session(id, in: context)
     }
 
-    /// Pauses the recording. Succeeds when it is paused, including when it already was. Waits for
-    /// the first microphone audio first; a resume or stop during that wait cancels it. A pause
-    /// during a resume waits for it, then pauses. Refused unless a recording runs or is paused.
+    /// Pauses the recording. Succeeds when it is paused, including when it already was. The
+    /// Recording service waits for the first microphone audio first and joins a pause or resume in
+    /// flight; a resume or stop during that wait cancels the pause. Refused unless a recording runs
+    /// or is paused.
     func pause() async -> Result<Void, TransitionError> {
-        if let resumeTask {
-            _ = await resumeTask.value
-        }
         guard isRecordingOrPaused else { return .failure(.notRecording) }
-        if viewModel.isPaused {
-            return .success(())
-        }
-        if let pauseTask {
-            return await pauseTask.value
-        }
-
-        // Cleared by the task itself, so a request made after it ends never joins it.
-        let task = Task { [weak self, viewModel] () -> Result<Void, TransitionError> in
-            defer { self?.pauseTask = nil }
-            guard await viewModel.waitForFirstMicAudio() else {
-                return .failure(Task.isCancelled ? .cancelled : .notRecording)
-            }
-            guard !Task.isCancelled else { return .failure(.cancelled) }
-            return await viewModel.pauseCapture() ? .success(()) : .failure(.notRecording)
-        }
-        pauseTask = task
-        return await task.value
+        return await viewModel.pauseCapture() ? .success(()) : .failure(.notRecording)
     }
 
     /// Resumes the recording. Succeeds when it runs, including when it was not paused. Cancels a
@@ -241,22 +202,7 @@ final class CaptureCoordinator {
     /// failed resume leaves the recording paused. Refused unless a recording runs or is paused.
     func resume() async -> Result<Void, TransitionError> {
         guard isRecordingOrPaused else { return .failure(.notRecording) }
-        if let pauseTask {
-            pauseTask.cancel()
-            _ = await pauseTask.value
-        }
-        if let resumeTask {
-            return await resumeTask.value
-        }
-        guard isRecordingOrPaused else { return .failure(.notRecording) }
-        guard viewModel.isPaused else { return .success(()) }
-
-        let task = Task { [weak self, viewModel] () -> Result<Void, TransitionError> in
-            defer { self?.resumeTask = nil }
-            return await viewModel.resumeCapture() ? .success(()) : .failure(.resumeFailed)
-        }
-        resumeTask = task
-        return await task.value
+        return await viewModel.resumeCapture() ? .success(()) : .failure(.resumeFailed)
     }
 
     /// Resumes a paused recording, otherwise pauses it. The app's pause/resume controls call this.
