@@ -243,8 +243,14 @@ final class RecordingServiceTests {
         let id = try await service.startRecording(in: workspace, appProcessID: unified ? 1234 : nil)
         let completed = CallCompletion()
         let stop = Task { let result = await service.stop(); completed.finish(); return result }
-        try await Task.sleep(for: .seconds(2))
+        // The stream stop stays hung until released below, so a stop that returns at all returned
+        // before it. Polled rather than slept, so a busy test run cannot miss it.
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !completed.completed, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(completed.completed)
+        #expect(stream.blockedCallCount > 0)
         stream.release()
         #expect(await stop.value == id)
         let saved = try fetchRecordingSession(id: id, from: ModelContext(container))
