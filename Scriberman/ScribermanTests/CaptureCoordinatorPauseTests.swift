@@ -60,12 +60,8 @@ struct CaptureCoordinatorPauseTests {
             permissionService: permissionService,
             userInputIdleProvider: NoUserInput(),
             userDefaults: userDefaults,
-            liveTranscriptionService: transcriber,
-            audioSyncConfig: AudioSyncConfig(store: userDefaults)
+            liveTranscriptionService: transcriber
         )
-        // The real writer reads the process's unified log on the main actor (about 3 s per call in a
-        // full test run), which stalls every main-actor test running alongside.
-        viewModel.writeSessionFailureLog = { _, _ in }
         let menuBarSettings = MenuBarSettings(userDefaults: userDefaults)
         viewModel.menuBarSettings = menuBarSettings
         let coordinator = CaptureCoordinator(
@@ -218,31 +214,6 @@ struct CaptureCoordinatorPauseTests {
     }
 
     // MARK: - Pausing
-
-    @Test
-    func aStartCheckThatPassedOnAppAudioAloneIsReportedToTheService() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.recordingService.frameCountQueue = [(mic: 0, app: 960)]
-        try await fixture.start(app: true)
-
-        await waitUntil { fixture.recordingService.startCheckPassedOnAppAudioAloneNoted }
-        #expect(fixture.recordingService.startCheckPassedOnAppAudioAloneNoted)
-    }
-
-    @Test
-    func aStartCheckThatPassedOnMicrophoneAudioIsNotReportedAsAppAudioAlone() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.recordingService.frameCountQueue = [(mic: 960, app: 960)]
-        try await fixture.start(app: true)
-        await waitUntil { fixture.recordingService.frameCountCallCount > 0 }
-        await settle()
-
-        #expect(!fixture.recordingService.startCheckPassedOnAppAudioAloneNoted)
-    }
 
     @Test
     func aFailedResumeStaysPausedWithItsErrorAndARetryClearsIt() async throws {

@@ -8,10 +8,29 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
     var isRecordingOverride = false
     var audioLevelOverride: Float = 0
     var startShouldThrow: RecordingError?
-    var startThrowSequence: [RecordingError] = []
     var startReturns: UUID = UUID()
     var stopReturns: UUID?
-    var startCalls: [(workspace: Workspace, micDeviceID: AudioDeviceID?, preferredMicDeviceUID: String?, captureDisplayID: CGDirectDisplayID?, capturedAppName: String?, appProcessID: pid_t?, title: String?, audioSyncFlags: AudioSyncFlags)] = []
+    /// Every start asked for, oldest first.
+    var startCalls: [StartCall] = []
+    /// When set, the start falls back to the microphone alone, as the service does when the app
+    /// cannot be captured.
+    var startFallsBackToMicOnly = false
+    /// When set, the start falls back to the system default microphone, as the service does when
+    /// the chosen microphone cannot be captured.
+    var startFallsBackToDefaultMic = false
+    /// When set, the start fails its start check with this session.
+    var startCheckFailsWithSessionID: UUID?
+
+    struct StartCall {
+        let request: RecordingRequest
+        var workspace: Workspace { request.workspace }
+        var micDeviceID: AudioDeviceID? { request.microphone?.id }
+        var preferredMicDeviceUID: String? { request.preferredMicrophoneUID }
+        var captureDisplayID: CGDirectDisplayID? { request.displayID }
+        var capturedAppName: String? { request.app?.name }
+        var appProcessID: pid_t? { request.app?.processID }
+        var title: String? { request.title }
+    }
     var retargetMicCalls: [String?] = []
     var pendingError: RecordingError?
 
@@ -60,69 +79,52 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
         return (counts.mic, counts.app, writeFailureCounts.mic, writeFailureCounts.app)
     }
 
-    var restartAudioCaptureResult = true
-    private(set) var restartAudioCaptureCallCount = 0
-
-    func restartAudioCapture() async -> Bool {
-        restartAudioCaptureCallCount += 1
-        return restartAudioCaptureResult
-    }
-
     /// When set, a start waits at this gate before it records the call.
     var startGate: AsyncGate?
 
-    func startRecording(
-        in workspace: Workspace,
-        micDeviceID: AudioDeviceID?,
-        preferredMicDeviceUID: String?,
-        captureDisplayID: CGDirectDisplayID?,
-        capturedAppName: String?,
-        appProcessID: pid_t?,
-        title: String?,
-        liveAudioContinuation: AsyncStream<LiveAudioChunk>.Continuation?,
-        liveAudioClock: LiveCaptureClock?,
-        audioSyncFlags: AudioSyncFlags
-    ) async throws(RecordingError) -> UUID {
+    func start(_ request: RecordingRequest) async throws -> RecordingStart {
         if let startGate {
             await startGate.pass()
         }
-        startCalls.append((
-            workspace: workspace,
-            micDeviceID: micDeviceID,
-            preferredMicDeviceUID: preferredMicDeviceUID,
-            captureDisplayID: captureDisplayID,
-            capturedAppName: capturedAppName,
-            appProcessID: appProcessID,
-            title: title,
-            audioSyncFlags: audioSyncFlags
-        ))
-        if !startThrowSequence.isEmpty {
-            throw startThrowSequence.removeFirst()
-        }
+        startCalls.append(StartCall(request: request))
         if let startShouldThrow {
             throw startShouldThrow
         }
-        self.liveAudioContinuation = liveAudioContinuation
-        lastStartCapturedDisplay = captureDisplayID != nil
-        elapsedOverride = 0
-        startedAt = Date()
-        lastResumedAt = nil
-        guard let persistsSessionsIn else {
-            return startReturns
+        if let startCheckFailsWithSessionID {
+            throw RecordingStartCheckFailure(sessionID: startCheckFailsWithSessionID)
         }
-        let context = ModelContext(persistsSessionsIn)
-        let session = RecordingSession(
-            duration: 0,
-            micAudioURL: "/tmp/mock-mic.wav",
-            appAudioURL: appProcessID != nil ? "/tmp/mock-app.wav" : nil,
-            title: title ?? "",
-            capturedAppName: capturedAppName,
-            status: .recording
+        let live = LiveRecordingSession()
+        self.liveAudioContinuation = live.audio.continuation
+        lastStartCapturedDisplay = request.displayID != nil
+        elapsedOverride = 0
+        let startedAt = Date()
+        self.startedAt = startedAt
+        lastResumedAt = nil
+        let appCaptured = request.app != nil && !startFallsBackToMicOnly && !startFallsBackToDefaultMic
+        var sessionID = startReturns
+        if let persistsSessionsIn {
+            let context = ModelContext(persistsSessionsIn)
+            let session = RecordingSession(
+                duration: 0,
+                micAudioURL: "/tmp/mock-mic.wav",
+                appAudioURL: appCaptured ? "/tmp/mock-app.wav" : nil,
+                title: request.title ?? "",
+                capturedAppName: appCaptured ? request.app?.name : nil,
+                status: .recording
+            )
+            context.insert(session)
+            try? context.save()
+            persistedSessionID = session.id
+            sessionID = session.id
+        }
+        return RecordingStart(
+            sessionID: sessionID,
+            startedAt: startedAt,
+            isAppCaptured: appCaptured,
+            isScreenCaptured: screenCaptureActiveOverride ?? (request.displayID != nil),
+            microphone: startFallsBackToDefaultMic ? nil : request.microphone,
+            live: live
         )
-        context.insert(session)
-        try? context.save()
-        persistedSessionID = session.id
-        return session.id
     }
 
     /// On the main actor, so concurrent callers are serialized as the real actor serializes them.
@@ -180,12 +182,6 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
         guard resumeResult else { throw RecordingResumeError.captureNotRestarted }
         if isPausedValue { lastResumedAt = Date() }
         isPausedValue = false
-    }
-
-    private(set) var startCheckPassedOnAppAudioAloneNoted = false
-
-    func noteStartCheckPassedOnAppAudioAlone() async {
-        startCheckPassedOnAppAudioAloneNoted = true
     }
 
     func isPaused() async -> Bool {
@@ -291,4 +287,31 @@ extension RecordingService {
     /// For tests that do not check the failure log. The real writer reads the unified log for
     /// seconds.
     static let failureLogDiscarded: FailureLogWriter = { _, _ in }
+}
+
+extension RecordingService {
+    /// For tests that build a real service and do not check the start: the check passes at once,
+    /// with or without audio written.
+    static let startCheckPassesAtOnce = StartCheck(delay: .zero, sleep: { _ in }, verdict: { _, _ in .unverifiable })
+
+    /// Starts a recording of a request built from these values and returns its session.
+    @discardableResult
+    func start(
+        in workspace: Workspace,
+        micDeviceID: AudioDeviceID? = nil,
+        preferredMicDeviceUID: String? = nil,
+        captureDisplayID: CGDirectDisplayID? = nil,
+        capturedAppName: String? = nil,
+        appProcessID: pid_t? = nil,
+        title: String? = nil
+    ) async throws -> UUID {
+        try await start(RecordingRequest(
+            workspace: workspace,
+            title: title,
+            microphone: micDeviceID.map { AudioInputDevice(id: $0, uid: "device-\($0)", name: "Device \($0)") },
+            preferredMicrophoneUID: preferredMicDeviceUID,
+            app: appProcessID.map { RecordingRequest.App(name: capturedAppName ?? "App", processID: $0) },
+            displayID: captureDisplayID
+        )).sessionID
+    }
 }

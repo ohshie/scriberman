@@ -1123,7 +1123,8 @@ final class AppStateTests {
                     workspaceService: workspaceService,
                     modelContainer: modelContainer,
                     captureHealthSleep: RecordingService.healthChecksNever,
-                    writeSessionFailureLog: RecordingService.failureLogDiscarded
+                    writeSessionFailureLog: RecordingService.failureLogDiscarded,
+            startCheck: RecordingService.startCheckPassesAtOnce
                 ),
                 transcriptionService: transcriptionService,
                 retranscriptionService: retranscriptionService,

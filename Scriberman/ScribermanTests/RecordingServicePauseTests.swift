@@ -294,7 +294,18 @@ struct RecordingServicePauseTests {
         func isPrivateAggregate(deviceID _: AudioDeviceID) -> Bool { false }
     }
 
-    private struct Fixture {
+    /// The starts the fixture made, newest last.
+    private final class Starts: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _all: [RecordingStart] = []
+        var all: [RecordingStart] { lock.withLock { _all } }
+        func append(_ start: RecordingStart) { lock.withLock { _all.append(start) } }
+    }
+
+    /// How the fixture's service checks a start.
+    enum StartCheckMode { case passesAtOnce, heldByTicker }
+
+    private struct Fixture: @unchecked Sendable {
         let service: RecordingService
         let container: ModelContainer
         let workspace: Workspace
@@ -307,27 +318,80 @@ struct RecordingServicePauseTests {
         let healthTicker: Ticker
         let failureLogs: FailureLogs
         let finalizer: RecordingFinalizer
-        let audio = AsyncStream<LiveAudioChunk>.makeStream()
-        let liveClock = LiveCaptureClock()
+        /// Waits out each start check when the fixture holds them.
+        let checkTicker: Ticker
+        let flags: UserDefaults
+        let starts: Starts
+
+        /// The live audio of the last start.
+        var audio: (stream: AsyncStream<LiveAudioChunk>, continuation: AsyncStream<LiveAudioChunk>.Continuation) {
+            starts.all.last!.live.audio
+        }
+        var liveClock: LiveCaptureClock { starts.all.last!.live.clock }
+
+        func request(
+            appProcessID: pid_t? = nil, micDeviceID: AudioDeviceID? = nil, preferredMic: String? = nil
+        ) -> RecordingRequest {
+            RecordingRequest(
+                workspace: workspace,
+                title: "Paused",
+                microphone: micDeviceID.flatMap { id in
+                    hardware.deviceUID(deviceID: id).map { AudioInputDevice(id: id, uid: $0, name: "Name of \($0)") }
+                },
+                preferredMicrophoneUID: preferredMic,
+                app: appProcessID.map { RecordingRequest.App(name: "App", processID: $0) },
+                displayID: nil
+            )
+        }
+
+        /// Starts with recovery as asked; the timeline mixdown is on.
+        func startRecording(_ request: RecordingRequest, recovery: Bool = true) async throws -> RecordingStart {
+            flags.set(true, forKey: AudioSyncConfig.FlagDefinitions.shipped.timelineMixdown.key)
+            flags.set(recovery, forKey: AudioSyncConfig.FlagDefinitions.shipped.captureHealthRecovery.key)
+            let started = try await service.start(request)
+            starts.append(started)
+            return started
+        }
 
         func start(
             appProcessID: pid_t? = nil, recovery: Bool = true,
             micDeviceID: AudioDeviceID? = nil, preferredMic: String? = nil
         ) async throws -> UUID {
-            try await service.startRecording(
-                in: workspace,
-                micDeviceID: micDeviceID,
-                preferredMicDeviceUID: preferredMic,
-                appProcessID: appProcessID,
-                title: "Paused",
-                liveAudioContinuation: audio.continuation,
-                liveAudioClock: liveClock,
-                audioSyncFlags: AudioSyncFlags(
-                    isTimelineMixdownEnabled: true,
+            try await startRecording(
+                request(appProcessID: appProcessID, micDeviceID: micDeviceID, preferredMic: preferredMic),
+                recovery: recovery
+            ).sessionID
+        }
 
-                    isCaptureHealthRecoveryEnabled: recovery
-                )
-            )
+        /// Starts with app audio alone written by the start check, so the check passes on it.
+        /// Needs a fixture that holds start checks.
+        func startOnAppAudioAlone(
+            appProcessID: pid_t, micDeviceID: AudioDeviceID? = nil, preferredMic: String? = nil
+        ) async throws -> UUID {
+            let starting = Task {
+                try await start(appProcessID: appProcessID, micDeviceID: micDeviceID, preferredMic: preferredMic)
+            }
+            await waitForStartCheck()
+            try sendUnifiedAppOnly(RecordingServicePauseTests.before, to: try #require(captures.unified.last))
+            await waitForAppFrames(960)
+            checkTicker.tick()
+            return try await starting.value
+        }
+
+        /// Waits until a start check waits, or 5 s.
+        func waitForStartCheck() async {
+            let deadline = Date().addingTimeInterval(5)
+            while !checkTicker.isSleeping, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+        }
+
+        /// Waits until the microphone writer has written `frames`, or times out.
+        func waitForMicFrames(_ frames: Int64) async {
+            let deadline = Date().addingTimeInterval(5)
+            while (await service.captureFrameCounts().mic ?? 0) < frames, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
         }
 
         /// Waits until the app writer has written `frames`, or times out.
@@ -412,7 +476,8 @@ struct RecordingServicePauseTests {
     private func makeFixture(
         permissionError: RecordingError? = nil,
         mixdown: any RecordingMixdownCoordinating = NoMixdown(),
-        health: CaptureHealthMonitor.Configuration = .default
+        health: CaptureHealthMonitor.Configuration = .default,
+        startCheck: StartCheckMode = .passesAtOnce
     ) async throws -> Fixture {
         let workspace = Workspace(
             rootURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -433,6 +498,14 @@ struct RecordingServicePauseTests {
         let healthTicker = Ticker()
         let failureLogs = FailureLogs()
         let finalizer = RecordingFinalizer(mixdownCoordinator: mixdown, screenVideoMuxer: NoMux())
+        let checkTicker = Ticker()
+        let flags = UserDefaults(suiteName: "RecordingServicePauseTests-\(UUID().uuidString)")!
+        let check = switch startCheck {
+        case .passesAtOnce: RecordingService.startCheckPassesAtOnce
+        case .heldByTicker: RecordingService.StartCheck(
+            delay: .seconds(1), sleep: { try await checkTicker.sleep($0) }, verdict: RecordingService.StartCheck.standard.verdict
+        )
+        }
         let service = RecordingService(
             workspaceService: workspaceService,
             modelContainer: container,
@@ -452,12 +525,15 @@ struct RecordingServicePauseTests {
             pauseWaitSleep: { try await pauseWait.sleep($0) },
             captureHealthConfiguration: health,
             captureHealthSleep: { try await healthTicker.sleep($0) },
-            writeSessionFailureLog: { failure, _ in failureLogs.write(failure) }
+            writeSessionFailureLog: { failure, _ in failureLogs.write(failure) },
+            startCheck: check,
+            audioSyncConfig: AudioSyncConfig(store: flags)
         )
         return Fixture(
             service: service, container: container, workspace: workspace, time: time, captures: captures,
             hardware: hardware, suspender: suspender, ticker: ticker, pauseWait: pauseWait,
-            healthTicker: healthTicker, failureLogs: failureLogs, finalizer: finalizer
+            healthTicker: healthTicker, failureLogs: failureLogs, finalizer: finalizer,
+            checkTicker: checkTicker, flags: flags, starts: Starts()
         )
     }
 
@@ -523,38 +599,6 @@ struct RecordingServicePauseTests {
         let sidecar = try #require(AudioFileStreamer.loadTimingSidecar(for: micURL))
         #expect(sidecar.segments.map { ($0.startHostTimeNanos - start) / 1_000_000 } == [0, 1_020, 1_040])
         #expect(sidecar.totalFrames == (try samples(micURL.path)).count)
-    }
-
-    @Test
-    func micOnlyStartVerificationRestartKeepsAppAbsent() async throws {
-        let fixture = try await makeFixture()
-        defer { fixture.remove() }
-        let id = try await fixture.start()
-        #expect(await fixture.service.restartAudioCapture())
-        #expect(fixture.captures.unified.count == 2)
-        #expect(fixture.captures.unified.allSatisfy { !$0.hasAppSource })
-        try fixture.sendMic(Self.before)
-        _ = await fixture.service.stop()
-        #expect(try fixture.session(id).appAudioURL == nil)
-    }
-
-    @Test
-    func failedChosenMicStartRetriesOnDefaultAndKeepsThePreferredMicForItsReturn() async throws {
-        let fixture = try await makeFixture()
-        defer { fixture.remove() }
-        fixture.captures.failStarts(1)
-        do {
-            _ = try await fixture.start(micDeviceID: 2, preferredMic: "device-b")
-            Issue.record("Expected the chosen microphone start to fail")
-        } catch {}
-        _ = try await fixture.start(preferredMic: "device-b")
-        #expect(fixture.captures.unified.map(\.currentMicDeviceUID) == ["device-b", nil])
-        fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
-        fixture.hardware.plug("device-b", id: 4)
-        await fixture.service.simulateHardwareChangeForTesting()
-        #expect(fixture.captures.unified.last?.currentMicDeviceUID == "device-b")
-        _ = await fixture.service.stop()
     }
 
     enum StartFailure: CaseIterable, Sendable { case streamRefused, screenPermissionDenied, microphonePermissionDenied, noUsableMic }
@@ -723,13 +767,11 @@ struct RecordingServicePauseTests {
 
     @Test
     func anchorsAreAdjustedAndSkipAFirstBufferInsideAPause() async throws {
-        let fixture = try await makeFixture()
+        let fixture = try await makeFixture(startCheck: .heldByTicker)
         defer { fixture.remove() }
-        _ = try await fixture.start(appProcessID: 1)
-        let session = try #require(fixture.captures.unified.last)
         let appStartedAt = fixture.time.host
-        try fixture.sendUnifiedAppOnly(Self.before, to: session)
-        await fixture.service.noteStartCheckPassedOnAppAudioAlone()
+        _ = try await fixture.startOnAppAudioAlone(appProcessID: 1)
+        let session = try #require(fixture.captures.unified.last)
         let pausedAt = fixture.time.host
         await fixture.service.pause()
         #expect(await fixture.service.isPaused())
@@ -902,8 +944,8 @@ struct RecordingServicePauseTests {
     func aSourceThatDeliversNothingDuringAPauseIsMarkedAtResume() async throws {
         let fixture = try await makeFixture()
         defer { fixture.remove() }
-        let live = LiveEvents(fixture.audio.stream)
         _ = try await fixture.start(appProcessID: 1)
+        let live = LiveEvents(fixture.audio.stream)
         let session = try #require(fixture.captures.unified.last)
         try fixture.sendUnified(Self.before, to: session)
         await fixture.service.pause()
@@ -928,8 +970,8 @@ struct RecordingServicePauseTests {
     func sourcesThatDeliverNothingAreMarkedAtAStopWhilePaused() async throws {
         let fixture = try await makeFixture()
         defer { fixture.remove() }
-        let live = LiveEvents(fixture.audio.stream)
         _ = try await fixture.start(appProcessID: 1)
+        let live = LiveEvents(fixture.audio.stream)
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
         await fixture.service.pause()
         _ = await fixture.service.stop()
@@ -942,8 +984,8 @@ struct RecordingServicePauseTests {
     func aRestartInPlaceDuringAPauseMarksBothSources() async throws {
         let fixture = try await makeFixture()
         defer { fixture.remove() }
-        let live = LiveEvents(fixture.audio.stream)
         _ = try await fixture.start(appProcessID: 1)
+        let live = LiveEvents(fixture.audio.stream)
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
         await fixture.service.pause()
         #expect(await fixture.service.restartAudioCaptureInPlace())
@@ -1915,17 +1957,19 @@ struct RecordingServicePauseTests {
 
     @Test
     func aPauseBeforeAnyMicAudioDoesNotReportThePreviousRecordingsMic() async throws {
-        let fixture = try await makeFixture()
+        let fixture = try await makeFixture(startCheck: .heldByTicker)
         defer { fixture.remove() }
         let service = fixture.service
-        _ = try await fixture.start(micDeviceID: 2, preferredMic: "device-b")
+        let starting = Task { try await fixture.start(micDeviceID: 2, preferredMic: "device-b") }
+        await fixture.waitForStartCheck()
         try fixture.sendMic(Self.before)
+        await fixture.waitForMicFrames(960)
+        fixture.checkTicker.tick()
+        _ = try await starting.value
         #expect(await eventually { await service.capturedMicrophone() == Self.capturingB })
         _ = await service.stop()
 
-        _ = try await fixture.start(appProcessID: 1, micDeviceID: 3, preferredMic: "device-c")
-        try fixture.sendUnifiedAppOnly(Self.before, to: try #require(fixture.captures.unified.last))
-        await service.noteStartCheckPassedOnAppAudioAlone()
+        _ = try await fixture.startOnAppAudioAlone(appProcessID: 1, micDeviceID: 3, preferredMic: "device-c")
         await service.pause()
         #expect(await service.isPaused())
 
@@ -2337,14 +2381,11 @@ extension RecordingServicePauseTests {
 
     @Test
     func aStartCheckPassedOnAppAudioAloneLetsAPauseStartWithoutMicrophoneAudio() async throws {
-        let fixture = try await makeFixture()
+        let fixture = try await makeFixture(startCheck: .heldByTicker)
         defer { fixture.remove() }
-        _ = try await fixture.start(appProcessID: 1)
-        let session = try #require(fixture.captures.unified.last)
-        try fixture.sendUnifiedAppOnly(Self.before, to: session)
+        _ = try await fixture.startOnAppAudioAlone(appProcessID: 1)
         fixture.pauseWait.holdsSleeps = true
 
-        await fixture.service.noteStartCheckPassedOnAppAudioAlone()
         await fixture.service.pause()
 
         #expect(await fixture.service.isPaused())
@@ -2758,3 +2799,265 @@ extension RecordingServicePauseTests {
     }
 }
 
+// MARK: - Start
+
+extension RecordingServicePauseTests {
+    private static let capturedB = AudioInputDevice(id: 2, uid: "device-b", name: "Name of device-b")
+
+    @Test
+    func aStartReturnsWhatWasCapturedOnlyAfterTheStartCheckPasses() async throws {
+        let fixture = try await makeFixture(startCheck: .heldByTicker)
+        defer { fixture.remove() }
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        let startedAt = fixture.time.date
+        let starting = Task {
+            try await fixture.startRecording(fixture.request(appProcessID: 7, micDeviceID: 2, preferredMic: "device-b"))
+        }
+        await fixture.waitForStartCheck()
+        #expect(await eventually { recorder.phases.last == .starting })
+        try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
+        await fixture.waitForMicFrames(960)
+        #expect(recorder.phases.filter { $0 != .idle } == [.starting])
+
+        fixture.checkTicker.tick()
+        let started = try await starting.value
+
+        #expect(fixture.checkTicker.requested == [.seconds(1)])
+        #expect(started.startedAt == startedAt)
+        #expect(started.isAppCaptured)
+        #expect(!started.isScreenCaptured)
+        #expect(started.microphone == Self.capturedB)
+        #expect(try fixture.session(started.sessionID).status == .recording)
+        #expect(await eventually { recorder.phases.last == .recording })
+        #expect(await fixture.service.stop() == started.sessionID)
+        let chunks = await fixture.chunks()
+        #expect(chunks.filter { $0.pauseNumber == nil }.count == 2)
+    }
+
+    @Test(arguments: [false, true])
+    func aStartWithNothingWrittenRestartsCaptureOnceAndPassesWhenAudioArrives(withApp: Bool) async throws {
+        let fixture = try await makeFixture(startCheck: .heldByTicker)
+        defer { fixture.remove() }
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        let starting = Task { try await fixture.start(appProcessID: withApp ? 7 : nil) }
+        await fixture.waitForStartCheck()
+        fixture.checkTicker.tick()
+        #expect(await eventually { fixture.captures.unified.count == 2 })
+        await fixture.waitForStartCheck()
+        try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
+        await fixture.waitForMicFrames(960)
+        #expect(recorder.phases.filter { $0 != .idle } == [.starting])
+        fixture.checkTicker.tick()
+        let id = try await starting.value
+
+        #expect(fixture.captures.unified.map(\.hasAppSource) == [withApp, withApp])
+        #expect(fixture.failureLogs.written.isEmpty)
+        _ = await fixture.service.stop()
+        let saved = try fixture.session(id)
+        #expect((saved.appAudioURL != nil) == withApp)
+        #expect(try samples(saved.micAudioURL) == run(Self.before, 1))
+    }
+
+    @Test(arguments: [false, true])
+    func aStartThatStaysSilentFailsAfterTheFailureLogAndKeepsItsSessionMarkedFailed(restartFails: Bool) async throws {
+        let fixture = try await makeFixture(startCheck: .heldByTicker)
+        defer { fixture.remove() }
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        let startedAt = fixture.time.date
+        let starting = Task { try await fixture.start() }
+        await fixture.waitForStartCheck()
+        if restartFails { fixture.captures.failStarts(1) }
+        fixture.checkTicker.tick()
+        if !restartFails {
+            #expect(await eventually { fixture.captures.unified.count == 2 })
+            await fixture.waitForStartCheck()
+            fixture.checkTicker.tick()
+        }
+
+        var failedSessionID: UUID?
+        do {
+            _ = try await starting.value
+            Issue.record("Expected the start to fail")
+        } catch let failure as RecordingStartCheckFailure {
+            failedSessionID = failure.sessionID
+        }
+        let sessionID = try #require(failedSessionID)
+
+        let log = try #require(fixture.failureLogs.written.first)
+        #expect(fixture.failureLogs.written.count == 1)
+        #expect(log.kind == .startVerification)
+        #expect(log.sessionID == sessionID)
+        #expect(log.startedAt == startedAt)
+        #expect(log.micFrames == 0)
+        #expect(log.appFrames == nil)
+        #expect(log.restartAttempted == !restartFails)
+        #expect(log.lastError == nil)
+        let session = try fixture.session(sessionID)
+        #expect(session.status == .error("Recording produced no audio."))
+        #expect(session.errorMessage == "Recording produced no audio.")
+        #expect(await fixture.service.isRecording() == false)
+        #expect(fixture.captures.liveSessionCount == 0)
+        #expect(await eventually { recorder.phases.last == .idle })
+        #expect(recorder.phases.filter { $0 != .idle } == [.starting])
+        #expect(recorder.endings.isEmpty)
+    }
+
+    @Test
+    func aFailedAppCaptureFallsBackToTheMicrophoneAlone() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        fixture.captures.failStarts(1)
+        let started = try await fixture.startRecording(fixture.request(appProcessID: 7, micDeviceID: 2, preferredMic: "device-b"))
+
+        #expect(!started.isAppCaptured)
+        #expect(started.microphone == Self.capturedB)
+        #expect(fixture.captures.unified.map(\.hasAppSource) == [true, false])
+        #expect(fixture.captures.unified.map(\.currentMicDeviceUID) == ["device-b", "device-b"])
+        #expect(try fixture.session(started.sessionID).appAudioURL == nil)
+        _ = await fixture.service.stop()
+    }
+
+    @Test
+    func aFailedChosenMicrophoneFallsBackToTheSystemDefaultAndKeepsThePreferredMicForItsReturn() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        fixture.captures.failStarts(1)
+        let started = try await fixture.startRecording(fixture.request(micDeviceID: 2, preferredMic: "device-b"))
+
+        #expect(started.microphone == nil)
+        #expect(fixture.captures.unified.map(\.currentMicDeviceUID) == ["device-b", nil])
+        fixture.hardware.unplug("device-b")
+        await fixture.service.simulateHardwareChangeForTesting()
+        fixture.hardware.plug("device-b", id: 4)
+        await fixture.service.simulateHardwareChangeForTesting()
+        #expect(fixture.captures.unified.last?.currentMicDeviceUID == "device-b")
+        _ = await fixture.service.stop()
+    }
+
+    @Test
+    func aStartThatFailsWithTheAppAndTheChosenMicrophoneTriesThreeTimesAndThrowsTheLastError() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        fixture.captures.failStarts(3)
+        do {
+            _ = try await fixture.startRecording(fixture.request(appProcessID: 7, micDeviceID: 2, preferredMic: "device-b"))
+            Issue.record("Expected the start to fail")
+        } catch {
+            guard case RecordingError.failedToStart(let reason)? = error as? RecordingError else {
+                Issue.record("Expected failedToStart, got \(error)")
+                return
+            }
+            #expect(error.localizedDescription == "Failed to start recording: \(reason)")
+        }
+        #expect(fixture.captures.unified.map(\.hasAppSource) == [true, false, false])
+        #expect(fixture.captures.unified.map(\.currentMicDeviceUID) == ["device-b", "device-b", nil])
+        #expect(try ModelContext(fixture.container).fetch(FetchDescriptor<RecordingSession>()).isEmpty)
+        #expect(await fixture.service.isRecording() == false)
+    }
+
+    @Test(arguments: [false, true])
+    func aStopWhileTheStartIsCheckedSavesTheRecordingAsARequestedStop(duringRestart: Bool) async throws {
+        let fixture = try await makeFixture(startCheck: .heldByTicker)
+        defer { fixture.remove() }
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        let starting = Task { try await fixture.start() }
+        await fixture.waitForStartCheck()
+        if duringRestart {
+            // Nothing written: the check restarts capture, and the stop arrives during the restart.
+            fixture.suspender.arm(.captureStart)
+            fixture.checkTicker.tick()
+            try #require(await fixture.suspender.waitUntilHolding())
+        } else {
+            try fixture.sendMic(Self.before)
+            await fixture.waitForMicFrames(960)
+        }
+
+        let service = fixture.service
+        let stopping = Task { await service.stop() }
+        if duringRestart { fixture.suspender.release() }
+        let stopped = await stopping.value
+        do {
+            _ = try await starting.value
+            Issue.record("Expected the start to end without a RecordingStart")
+        } catch {
+            #expect(error is CancellationError)
+        }
+
+        let sessions = try ModelContext(fixture.container).fetch(FetchDescriptor<RecordingSession>())
+        if duringRestart {
+            // No audio was written, so the start counts as cancelled.
+            #expect(stopped == nil)
+            #expect(sessions.isEmpty)
+            #expect(recorder.endings.isEmpty)
+        } else {
+            let id = try #require(stopped)
+            #expect(sessions.map(\.id) == [id])
+            let session = try fixture.session(id)
+            #expect(session.status == .recorded)
+            #expect(try samples(session.micAudioURL) == run(Self.before, 1))
+            #expect(await eventually { recorder.endings == [RecordingEnding(sessionID: id, reason: .requested)] })
+        }
+        #expect(fixture.failureLogs.written.isEmpty)
+        #expect(await fixture.service.isRecording() == false)
+        #expect(await eventually { fixture.captures.liveSessionCount == 0 })
+        #expect(await eventually { recorder.phases.last == .idle })
+        #expect(!recorder.phases.contains(.recording))
+
+        let next = Task { try await fixture.start() }
+        await fixture.waitForStartCheck()
+        try fixture.sendMic(Self.after)
+        await fixture.waitForMicFrames(960)
+        fixture.checkTicker.tick()
+        let id = try await next.value
+        #expect(await fixture.service.stop() == id)
+    }
+
+    @Test
+    func pauseAndResumeDoNothingWhileTheStartIsChecked() async throws {
+        let fixture = try await makeFixture(startCheck: .heldByTicker)
+        defer { fixture.remove() }
+        let starting = Task { try await fixture.start() }
+        await fixture.waitForStartCheck()
+        try fixture.sendMic(Self.before)
+        await fixture.waitForMicFrames(960)
+
+        await fixture.service.pause()
+        #expect(await fixture.service.isPaused() == false)
+        try await fixture.service.resume()
+
+        fixture.checkTicker.tick()
+        _ = try await starting.value
+        #expect(await fixture.service.isPaused() == false)
+        _ = await fixture.service.stop()
+    }
+
+    @Test
+    func theHealthLoopStartsOnlyAfterTheStartCheckPasses() async throws {
+        let fixture = try await makeFixture(startCheck: .heldByTicker)
+        defer { fixture.remove() }
+        let starting = Task { try await fixture.start() }
+        await fixture.waitForStartCheck()
+        try fixture.sendMic(Self.before)
+        await fixture.waitForMicFrames(960)
+        #expect(fixture.healthTicker.requested.isEmpty)
+
+        fixture.checkTicker.tick()
+        _ = try await starting.value
+        await fixture.waitForHealthWait()
+        #expect(fixture.healthTicker.requested == [RecordingService.captureHealthInterval])
+        _ = await fixture.service.stop()
+    }
+
+    @Test
+    func eachStartReadsTheAudioSyncFlagsCurrentAtItsStart() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let first = try await fixture.start(recovery: false)
+        _ = await fixture.service.stop()
+        let second = try await fixture.start(recovery: true)
+        _ = await fixture.service.stop()
+
+        #expect(try fixture.session(first).audioSyncFlags == AudioSyncFlags(isTimelineMixdownEnabled: true, isCaptureHealthRecoveryEnabled: false))
+        #expect(try fixture.session(second).audioSyncFlags == AudioSyncFlags(isTimelineMixdownEnabled: true, isCaptureHealthRecoveryEnabled: true))
+    }
+}

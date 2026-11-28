@@ -46,13 +46,16 @@ struct LiveAudioChunk: Sendable {
 /// The streams and their only consumers belong to one recording attempt.
 @MainActor
 final class LiveRecordingSession {
-    let generation = UUID()
-    let clock = LiveCaptureClock()
-    let audio = AsyncStream<LiveAudioChunk>.makeStream(bufferingPolicy: .unbounded)
-    let results = AsyncStream<TranscriptSegment>.makeStream(bufferingPolicy: .unbounded)
+    nonisolated let generation = UUID()
+    nonisolated let clock = LiveCaptureClock()
+    nonisolated let audio = AsyncStream<LiveAudioChunk>.makeStream(bufferingPolicy: .unbounded)
+    nonisolated let results = AsyncStream<TranscriptSegment>.makeStream(bufferingPolicy: .unbounded)
     var audioConsumer: Task<Void, Never>?
     var resultConsumer: Task<Void, Never>?
     private var drainTask: Task<LiveSessionResult, Never>?
+
+    /// Nonisolated so the Recording service makes it without a hop to the main actor.
+    nonisolated init() {}
 
     /// User stop and capture-start failure can request teardown concurrently.
     /// Both wait for the same drain and flush.
