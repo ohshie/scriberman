@@ -366,7 +366,7 @@ final class NewSessionViewModel {
         isPaused = false
         resumeFailureMessage = nil
         // Nothing is written while paused, so the pause is not a stall. The restart budget stays.
-        captureHealthMonitor.restartStallClocks(at: Date())
+        captureHealthMonitor.restartStallClocks(at: captureHealthClock())
         return true
     }
 
@@ -1055,7 +1055,8 @@ final class NewSessionViewModel {
     }
 
     /// Supplies the recording start time. Overridable so tests can move time without waiting real
-    /// seconds. Idle prompt, capture health and snooze timing read `Date()` themselves.
+    /// seconds. Idle prompt and snooze timing read `Date()` themselves; capture health reads
+    /// `captureHealthClock`.
     var clock: @MainActor () -> Date = { Date() }
 
     // MARK: - Capture health
@@ -1067,6 +1068,10 @@ final class NewSessionViewModel {
     /// How often capture health is evaluated. The recording monitor's own tick is 50 ms, which is
     /// what the level meters need and far finer than a stall threshold measured in seconds.
     var captureHealthEvaluationInterval: TimeInterval = 1
+
+    /// The time capture health is judged by, including the stall clocks a resume restarts.
+    /// Overridable so tests do not depend on how fast the main actor runs them.
+    var captureHealthClock: @MainActor () -> Date = { Date() }
 
     /// The effect the monitor produced on its most recent evaluation. Observed by tests; while
     /// detection is observation-only this is also the only record of what it decided.
@@ -1088,7 +1093,7 @@ final class NewSessionViewModel {
     /// Evaluates capture health at most once per `captureHealthEvaluationInterval`, and applies the
     /// resulting effect.
     private func evaluateCaptureHealth(workspace: Workspace, context: ModelContext) async {
-        let now = Date()
+        let now = captureHealthClock()
         if let last = lastCaptureHealthEvaluationAt,
            now.timeIntervalSince(last) < captureHealthEvaluationInterval {
             return

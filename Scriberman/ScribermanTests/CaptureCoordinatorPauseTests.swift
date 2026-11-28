@@ -63,6 +63,9 @@ struct CaptureCoordinatorPauseTests {
             liveTranscriptionService: transcriber,
             audioSyncConfig: AudioSyncConfig(store: userDefaults)
         )
+        // The real writer reads the process's unified log on the main actor (about 3 s per call in a
+        // full test run), which stalls every main-actor test running alongside.
+        viewModel.writeSessionFailureLog = { _, _ in }
         let menuBarSettings = MenuBarSettings(userDefaults: userDefaults)
         viewModel.menuBarSettings = menuBarSettings
         let coordinator = CaptureCoordinator(
@@ -594,11 +597,16 @@ struct CaptureCoordinatorPauseTests {
         #expect(fixture.recordingService.captureHealthSnapshotCallCount > whilePaused + 1)
     }
 
+    /// Health is judged on a manual clock, so a slow main actor in a full test run cannot make the
+    /// frozen frames look stalled.
     @Test
     func aLongPauseDoesNotMakeTheMicrophoneLookStalledAtResume() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
         enableCaptureHealth(fixture, stallThreshold: 0.5)
+        fixture.viewModel.captureHealthEvaluationInterval = 0
+        var now = Date(timeIntervalSinceReferenceDate: 1_000)
+        fixture.viewModel.captureHealthClock = { now }
         // Frames advance while recording and stand still from the pause on.
         var frames: Int64 = 0
         var advancing = true
@@ -611,11 +619,14 @@ struct CaptureCoordinatorPauseTests {
 
         advancing = false
         _ = await fixture.coordinator.pause()
-        await settle(.seconds(1))
+        now = now.addingTimeInterval(60)
         _ = await fixture.coordinator.resume()
         let resumedAt = fixture.recordingService.captureHealthSnapshotCallCount
         await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= resumedAt + 5 }
-        await settle(.milliseconds(100))
+        // Still inside the threshold, counted from the resume.
+        now = now.addingTimeInterval(0.4)
+        let later = fixture.recordingService.captureHealthSnapshotCallCount
+        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= later + 5 }
 
         #expect(fixture.recordingService.restartAudioCaptureInPlaceCallCount == 0)
         #expect(fixture.viewModel.lastCaptureHealthEffect == .none)
