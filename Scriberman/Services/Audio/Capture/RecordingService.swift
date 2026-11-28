@@ -96,6 +96,11 @@ actor RecordingService: RecordingServiceProtocol {
     /// Starts a capture session's stream. Injected so tests can start sessions on stub streams;
     /// the real start needs live `SCShareableContent` and TCC grants.
     typealias CaptureSessionStarter = @Sendable (CaptureSessionStart) async throws -> Void
+    /// Waits between two snapshots. Injected so tests can tick snapshots by hand.
+    typealias SnapshotSleep = @Sendable (Duration) async throws -> Void
+
+    /// How often a snapshot is sent while the phase is not idle.
+    static let snapshotInterval: Duration = .milliseconds(50)
 
     private let workspaceService: WorkspaceServiceProtocol
     private let modelContainer: ModelContainer
@@ -114,6 +119,13 @@ actor RecordingService: RecordingServiceProtocol {
     /// The host clock that pauses and the stop are timed by.
     private let hostNow: HostTimeProvider
     private let startCaptureSession: CaptureSessionStarter
+    private let snapshotSleep: SnapshotSleep
+    private var snapshotSubscribers: [UUID: AsyncStream<RecordingEvent>.Continuation] = [:]
+    /// The phase of the last snapshot sent on a phase change.
+    private var publishedPhase: RecordingPhase = .idle
+    private var snapshotTicker: Task<Void, Never>?
+    /// When the current recording was last resumed, by `now`.
+    private var lastResumedAt: Date?
     private var startRequestInProgress = false
     private var startCancellationRequested = false
     private var captureStartTask: Task<Void, any Error>?
@@ -235,7 +247,9 @@ actor RecordingService: RecordingServiceProtocol {
         case stopping(Task<UUID?, Never>)
     }
 
-    private var lifecycleState: LifecycleState = .idle
+    private var lifecycleState: LifecycleState = .idle {
+        didSet { publishIfPhaseChanged() }
+    }
     private var isRecordingValue: Bool {
         if case .recording = lifecycleState {
             return true
@@ -282,8 +296,10 @@ actor RecordingService: RecordingServiceProtocol {
             case .unified(let session):
                 try await session.start()
             }
-        }
+        },
+        snapshotSleep: @escaping SnapshotSleep = { try await Task.sleep(for: $0) }
     ) {
+        self.snapshotSleep = snapshotSleep
         self.workspaceService = workspaceService
         self.modelContainer = modelContainer
         self.hardware = hardware
@@ -427,7 +443,15 @@ actor RecordingService: RecordingServiceProtocol {
     }
 
     func activityTimestamps() async -> (mic: Date?, app: Date?) {
-        (unifiedCaptureSession?.micLastActivityAt, appAudioURL == nil ? nil : unifiedCaptureSession?.appLastActivityAt)
+        let activity = currentActivity()
+        return (activity.mic, activity.app)
+    }
+
+    private func currentActivity() -> RecordingActivity {
+        RecordingActivity(
+            mic: unifiedCaptureSession?.micLastActivityAt,
+            app: appAudioURL == nil ? nil : unifiedCaptureSession?.appLastActivityAt
+        )
     }
 
     /// Frames written per source since capture started, plus write failures.
@@ -446,11 +470,115 @@ actor RecordingService: RecordingServiceProtocol {
     }
 
     func audioLevels() async -> (mic: Float, app: Float) {
-        guard !isPaused() else { audioLevelValue = 0; return (0, 0) }
-        let mic = unifiedCaptureSession?.micAudioLevel ?? 0
-        let app = appAudioURL == nil ? 0 : unifiedCaptureSession?.appAudioLevel ?? 0
-        audioLevelValue = max(mic, app)
-        return (mic, app)
+        let levels = currentLevels()
+        audioLevelValue = max(levels.mic, levels.app)
+        return (levels.mic, levels.app)
+    }
+
+    private func currentLevels() -> RecordingLevels {
+        guard !isPaused() else { return .silent }
+        return RecordingLevels(
+            mic: unifiedCaptureSession?.micAudioLevel ?? 0,
+            app: appAudioURL == nil ? 0 : unifiedCaptureSession?.appAudioLevel ?? 0
+        )
+    }
+
+    // MARK: - Snapshots
+
+    /// Snapshots of the live recording: the current one at once, then one every
+    /// `snapshotInterval` while the phase is not idle, and one at once on every phase change.
+    func events() -> AsyncStream<RecordingEvent> {
+        // Only the newest snapshot is kept for a subscriber that falls behind, so it never works
+        // through stale ones.
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: RecordingEvent.self, bufferingPolicy: .bufferingNewest(1)
+        )
+        let id = UUID()
+        snapshotSubscribers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeSnapshotSubscriber(id) }
+        }
+        continuation.yield(.snapshot(currentSnapshot()))
+        updateSnapshotTicker()
+        return stream
+    }
+
+    private func removeSnapshotSubscriber(_ id: UUID) {
+        snapshotSubscribers[id] = nil
+        updateSnapshotTicker()
+    }
+
+    private var phase: RecordingPhase {
+        switch lifecycleState {
+        case .idle: .idle
+        case .starting: .starting
+        case .recording: captureGates.clock.isPaused ? .paused : .recording
+        case .stopping: .stopping
+        }
+    }
+
+    private func currentSnapshot() -> RecordingSnapshot {
+        let phase = self.phase
+        switch phase {
+        case .idle:
+            return .idle
+        case .starting:
+            return RecordingSnapshot(
+                phase: .starting, elapsed: 0, capturedMicrophone: nil, levels: .silent,
+                activityTimestamps: currentActivity(), startedAt: nil, lastResumedAt: nil
+            )
+        case .recording, .paused, .stopping:
+            let startedAt = recordingStartedAt
+            return RecordingSnapshot(
+                phase: phase,
+                elapsed: startedAt.map { savedDuration(from: $0, to: now()) } ?? 0,
+                capturedMicrophone: capturedMicrophone(),
+                levels: currentLevels(),
+                activityTimestamps: currentActivity(),
+                startedAt: startedAt,
+                lastResumedAt: lastResumedAt
+            )
+        }
+    }
+
+    private func publishSnapshot() {
+        guard !snapshotSubscribers.isEmpty else { return }
+        let event = RecordingEvent.snapshot(currentSnapshot())
+        for continuation in snapshotSubscribers.values {
+            continuation.yield(event)
+        }
+    }
+
+    /// Sends a snapshot when the phase changed since the last one.
+    private func publishIfPhaseChanged() {
+        let phase = self.phase
+        guard phase != publishedPhase else { return }
+        publishedPhase = phase
+        publishSnapshot()
+        updateSnapshotTicker()
+    }
+
+    /// Runs the ticker only while the phase is not idle and someone is subscribed.
+    private func updateSnapshotTicker() {
+        if publishedPhase == .idle || snapshotSubscribers.isEmpty {
+            snapshotTicker?.cancel()
+            snapshotTicker = nil
+        } else if snapshotTicker == nil {
+            let sleep = snapshotSleep
+            snapshotTicker = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await sleep(Self.snapshotInterval) } catch { return }
+                    guard let self, await self.publishTick() else { return }
+                }
+            }
+        }
+    }
+
+    /// One tick of the ticker. False once the recording is idle.
+    private func publishTick() -> Bool {
+        guard !Task.isCancelled, publishedPhase != .idle, !snapshotSubscribers.isEmpty else { return false }
+        publishSnapshot()
+        return true
     }
 
     /// Records that a capture stream stopped on its own during an active recording.
@@ -721,6 +849,7 @@ actor RecordingService: RecordingServiceProtocol {
             throw RecordingError.alreadyRecording
         }
         CaptureTrace.beginRecording("micOnly=\(appProcessID == nil)")
+        lastResumedAt = nil
         lifecycleState = .starting
         startCancellationRequested = false
         startRequestInProgress = true
@@ -1144,6 +1273,7 @@ actor RecordingService: RecordingServiceProtocol {
         if captureGates.clock.pause(at: hostNow) {
             micDeviceCapturedAtPause = capturedMicDevice
             screenCaptureSession?.recordingDidPause()
+            publishIfPhaseChanged()
         }
         return true
     }
@@ -1182,6 +1312,8 @@ actor RecordingService: RecordingServiceProtocol {
         } while !micTransitionsInFlight.isEmpty
         acknowledgeStreamFailuresHandledByResume()
         guard captureGates.clock.resume(at: hostNow) else { return true }
+        lastResumedAt = now()
+        publishIfPhaseChanged()
         screenCaptureSession?.recordingDidResume()
         // A source that delivered nothing past the pause start has not marked it yet. Callbacks
         // already queued go first, so the marker follows any audio they still carry.

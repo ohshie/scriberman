@@ -64,7 +64,7 @@ final class NewSessionViewModel {
 
     // MARK: - Captured microphone
 
-    /// The microphone the recording is capturing, from the recording monitor. Nil outside a
+    /// The microphone the recording is capturing, from the recording's snapshots. Nil outside a
     /// recording.
     var capturedMicrophone: CapturedMicrophone? {
         state == .recording ? monitoredCapturedMicrophone : nil
@@ -78,12 +78,6 @@ final class NewSessionViewModel {
     nonisolated static let resumeFailedMessage = "Recording could not be resumed."
     /// How often a pause checks for the first microphone audio while it waits for it.
     var pauseWaitPollInterval: Duration = .milliseconds(20)
-    /// When the current pause began, by `clock`.
-    private var pauseStartedAt: Date?
-    /// Paused time before the current pause, by `clock`.
-    private var completedPausesDuration: TimeInterval = 0
-    /// When the recording was last resumed, by the idle prompt's clock.
-    private var resumedAt: Date?
     /// True once the microphone has written audio during this recording.
     private var hasMicAudio = false
     /// True once the start check passed on app audio while the microphone had written nothing.
@@ -93,8 +87,8 @@ final class NewSessionViewModel {
     /// The levels sit outside observation: the wave reads them on each frame it draws,
     /// so a level change invalidates no view.
     @ObservationIgnored let meterLevels = MeterLevelBox()
-    /// Whole seconds since the current recording started. Kept apart from `state` and published
-    /// only when the second changes, so the monitor's 50 ms ticks reach the timer and nothing else.
+    /// Whole seconds of the snapshot's elapsed time. Kept apart from `state` and published only
+    /// when the second changes, so the 50 ms snapshots reach the timer and nothing else.
     private(set) var elapsedTime: TimeInterval = 0
     var isIdle: Bool {
         if case .idle = state {
@@ -328,9 +322,6 @@ final class NewSessionViewModel {
     private func clearPauseState() {
         isPaused = false
         resumeFailureMessage = nil
-        pauseStartedAt = nil
-        completedPausesDuration = 0
-        resumedAt = nil
         hasMicAudio = false
         startCheckPassedOnAppAudioAlone = false
     }
@@ -358,10 +349,7 @@ final class NewSessionViewModel {
     /// Pauses capture. True when the recording is paused.
     func pauseCapture() async -> Bool {
         guard await recordingService.pauseRecording(), !isIdle else { return false }
-        if !isPaused {
-            isPaused = true
-            pauseStartedAt = clock()
-        }
+        isPaused = true
         return true
     }
 
@@ -375,23 +363,11 @@ final class NewSessionViewModel {
             return false
         }
         guard isPaused else { return true }
-        if let pauseStartedAt {
-            completedPausesDuration += max(0, clock().timeIntervalSince(pauseStartedAt))
-        }
-        pauseStartedAt = nil
         isPaused = false
         resumeFailureMessage = nil
-        let now = Date()
-        resumedAt = now
         // Nothing is written while paused, so the pause is not a stall. The restart budget stays.
-        captureHealthMonitor.restartStallClocks(at: now)
+        captureHealthMonitor.restartStallClocks(at: captureHealthClock())
         return true
-    }
-
-    /// Recorded time: wall time since the start, less the time spent paused.
-    private func recordedSeconds(since startedAt: Date, now: Date) -> TimeInterval {
-        let currentPause = pauseStartedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0
-        return max(0, now.timeIntervalSince(startedAt) - completedPausesDuration - currentPause)
     }
 
     /// Tears the prompt down. Safe to call when it is not showing.
@@ -1031,51 +1007,56 @@ final class NewSessionViewModel {
         monitoredCapturedMicrophone = nil
         monitoredHasCapturedMicrophone = false
         recordingMonitorTask = Task { [weak self] in
-            while let self, !Task.isCancelled {
-                let isRecording = await recordingService.isRecording()
-                guard isRecording else {
-                    // `state = .idle` used to sit inside the `if let pendingError`, and
-                    // `pendingError` was never assigned, so it was unreachable: capture ending
-                    // behind the view model's back left the UI showing a recording forever.
-                    if let pendingError = await recordingService.consumePendingError() {
-                        errorMessage = pendingError.localizedDescription
-                    }
-                    state = .idle
-                    clearPauseState()
-                    break
-                }
-
-                // The wave rests while paused, whatever the service last measured.
-                let levels = isPaused ? (mic: Float(0), app: Float(0)) : await recordingService.audioLevels()
-                meterLevels.mic = levels.mic
-                meterLevels.app = levels.app
-                let captured = await recordingService.capturedMicrophone()
-                if captured != monitoredCapturedMicrophone {
-                    CaptureTrace.log("uiCapturedMic", "state=\(String(describing: captured))")
-                    monitoredCapturedMicrophone = captured
-                    if case .capturing = captured { monitoredHasCapturedMicrophone = true }
-                }
-                let now = clock()
-                let startedAt = recordingStartedAt ?? now
-                let wholeSeconds = recordedSeconds(since: startedAt, now: now).rounded(.down)
-                if wholeSeconds != elapsedTime {
-                    elapsedTime = wholeSeconds
-                }
-
-                await evaluateIdlePrompt(recordingStartedAt: startedAt)
-                // Nothing is written while paused, so health is not judged then.
-                if !isPaused {
-                    await evaluateCaptureHealth(workspace: workspace, context: context)
-                }
-
-                try? await Task.sleep(for: .milliseconds(50))
+            guard let events = await self?.recordingService.events() else { return }
+            for await event in events {
+                guard let self, !Task.isCancelled else { return }
+                guard case .snapshot(let snapshot) = event else { continue }
+                guard await apply(snapshot, workspace: workspace, context: context) else { return }
             }
         }
     }
 
-    /// Supplies the recording start time and the time the monitor computes elapsed time from.
-    /// Overridable so tests can move time without waiting real seconds. Idle prompt, capture
-    /// health and snooze timing read `Date()` themselves.
+    /// Shows one snapshot and runs the checks that follow the recording. False once the recording
+    /// is idle, which ends the monitor.
+    private func apply(_ snapshot: RecordingSnapshot, workspace: Workspace, context: ModelContext) async -> Bool {
+        guard snapshot.phase != .idle else {
+            // `state = .idle` used to sit inside the `if let pendingError`, and
+            // `pendingError` was never assigned, so it was unreachable: capture ending
+            // behind the view model's back left the UI showing a recording forever.
+            if let pendingError = await recordingService.consumePendingError() {
+                errorMessage = pendingError.localizedDescription
+            }
+            state = .idle
+            clearPauseState()
+            return false
+        }
+
+        // The wave rests while paused, whatever the service last measured.
+        let levels = isPaused ? RecordingLevels.silent : snapshot.levels
+        meterLevels.mic = levels.mic
+        meterLevels.app = levels.app
+        let captured = snapshot.capturedMicrophone
+        if captured != monitoredCapturedMicrophone {
+            CaptureTrace.log("uiCapturedMic", "state=\(String(describing: captured))")
+            monitoredCapturedMicrophone = captured
+            if case .capturing = captured { monitoredHasCapturedMicrophone = true }
+        }
+        let wholeSeconds = snapshot.elapsed.rounded(.down)
+        if wholeSeconds != elapsedTime {
+            elapsedTime = wholeSeconds
+        }
+
+        await evaluateIdlePrompt(snapshot)
+        // Nothing is written while paused, so health is not judged then.
+        if !isPaused {
+            await evaluateCaptureHealth(workspace: workspace, context: context)
+        }
+        return true
+    }
+
+    /// Supplies the recording start time. Overridable so tests can move time without waiting real
+    /// seconds. Idle prompt and snooze timing read `Date()` themselves; capture health reads
+    /// `captureHealthClock`.
     var clock: @MainActor () -> Date = { Date() }
 
     // MARK: - Capture health
@@ -1087,6 +1068,10 @@ final class NewSessionViewModel {
     /// How often capture health is evaluated. The recording monitor's own tick is 50 ms, which is
     /// what the level meters need and far finer than a stall threshold measured in seconds.
     var captureHealthEvaluationInterval: TimeInterval = 1
+
+    /// The time capture health is judged by, including the stall clocks a resume restarts.
+    /// Overridable so tests do not depend on how fast the main actor runs them.
+    var captureHealthClock: @MainActor () -> Date = { Date() }
 
     /// The effect the monitor produced on its most recent evaluation. Observed by tests; while
     /// detection is observation-only this is also the only record of what it decided.
@@ -1108,7 +1093,7 @@ final class NewSessionViewModel {
     /// Evaluates capture health at most once per `captureHealthEvaluationInterval`, and applies the
     /// resulting effect.
     private func evaluateCaptureHealth(workspace: Workspace, context: ModelContext) async {
-        let now = Date()
+        let now = captureHealthClock()
         if let last = lastCaptureHealthEvaluationAt,
            now.timeIntervalSince(last) < captureHealthEvaluationInterval {
             return
@@ -1230,9 +1215,9 @@ final class NewSessionViewModel {
 
     // MARK: - Idle session prompt
 
-    /// Evaluates idleness once per monitor tick and applies the resulting effect.
-    private func evaluateIdlePrompt(recordingStartedAt: Date) async {
-        let timestamps = await recordingService.activityTimestamps()
+    /// Evaluates idleness once per snapshot and applies the resulting effect.
+    private func evaluateIdlePrompt(_ recording: RecordingSnapshot) async {
+        let timestamps = recording.activityTimestamps
         let now = Date()
         var userInput: Date?
         if idlePromptSettings.watchUserInput, let seconds = userInputIdleProvider.secondsSinceLastInput() {
@@ -1243,14 +1228,14 @@ final class NewSessionViewModel {
             appAudio: timestamps.app,
             micAudio: timestamps.mic,
             userInput: userInput,
-            resumedAt: resumedAt
+            resumedAt: recording.lastResumedAt
         )
 
         let effect = idlePromptMachine.update(
             now: now,
             snapshot: snapshot,
             settings: idlePromptSettings,
-            recordingStartedAt: recordingStartedAt,
+            recordingStartedAt: recording.startedAt ?? now,
             isApplicable: isIdlePromptApplicable
         )
 

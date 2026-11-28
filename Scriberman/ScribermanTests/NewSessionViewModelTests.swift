@@ -61,6 +61,9 @@ struct NewSessionViewModelTests {
             saveContext: saveContext ?? { try $0.save() },
             audioSyncConfig: AudioSyncConfig(store: userDefaults)
         )
+        // The real writer reads the process's unified log on the main actor (about 3 s per call in a
+        // full test run), which stalls every main-actor test running alongside.
+        viewModel.writeSessionFailureLog = { _, _ in }
         let menuBarSettings = MenuBarSettings(userDefaults: userDefaults)
         viewModel.menuBarSettings = menuBarSettings
 
@@ -463,17 +466,15 @@ struct NewSessionViewModelTests {
     }
 
     @Test
-    func testRecordingElapsedTimeFollowsInjectedClock() async {
+    func recordingElapsedTimeFollowsTheSnapshot() async {
         let fixture = makeFixture()
         defer { fixture.cleanup() }
 
         fixture.permissionService.micStatus = .granted
         fixture.recordingService.isRecordingOverride = true
-        var now = Date(timeIntervalSinceReferenceDate: 1_000)
-        fixture.viewModel.clock = { now }
 
         await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        now = now.addingTimeInterval(90)
+        fixture.recordingService.elapsedOverride = 90.7
 
         await waitUntil(timeout: .seconds(3)) { fixture.viewModel.elapsedTime == 90 }
         #expect(fixture.viewModel.elapsedTime == 90)
@@ -673,21 +674,19 @@ struct NewSessionViewModelTests {
         defer { fixture.cleanup() }
         fixture.permissionService.micStatus = .granted
         fixture.recordingService.isRecordingOverride = true
-        var now = Date(timeIntervalSinceReferenceDate: 1_000)
-        fixture.viewModel.clock = { now }
 
         await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
         let elapsedReaders = ObservationCounter { _ = fixture.viewModel.elapsedTime }
 
-        now = now.addingTimeInterval(0.4)
+        fixture.recordingService.elapsedOverride = 0.4
         await confirmTicks(fixture)
-        now = now.addingTimeInterval(0.5)
+        fixture.recordingService.elapsedOverride = 0.9
         await confirmTicks(fixture)
 
         #expect(elapsedReaders.count == 0)
         #expect(fixture.viewModel.elapsedTime == 0)
 
-        now = now.addingTimeInterval(0.2)
+        fixture.recordingService.elapsedOverride = 1.1
         await waitUntil { fixture.viewModel.elapsedTime == 1 }
 
         #expect(fixture.viewModel.elapsedTime == 1)
@@ -701,16 +700,13 @@ struct NewSessionViewModelTests {
         defer { fixture.cleanup() }
         fixture.permissionService.micStatus = .granted
         fixture.recordingService.isRecordingOverride = true
-        var now = Date(timeIntervalSinceReferenceDate: 1_000)
-        fixture.viewModel.clock = { now }
 
         await fixture.viewModel.startRecording(title: "First", context: fixture.context)
-        now = now.addingTimeInterval(90)
+        fixture.recordingService.elapsedOverride = 90
         await waitUntil { fixture.viewModel.elapsedTime == 90 }
         #expect(fixture.viewModel.elapsedTime == 90)
         _ = await fixture.viewModel.stopRecording(context: fixture.context)
 
-        now = now.addingTimeInterval(600)
         await fixture.viewModel.startRecording(title: "Second", context: fixture.context)
 
         #expect(fixture.viewModel.elapsedTime == 0)
@@ -725,12 +721,10 @@ struct NewSessionViewModelTests {
         defer { fixture.cleanup() }
         fixture.permissionService.micStatus = .granted
         fixture.recordingService.isRecordingOverride = true
-        var now = Date(timeIntervalSinceReferenceDate: 1_000)
-        fixture.viewModel.clock = { now }
         let session = RecordingSession(createdAt: .now, duration: 3_600, micAudioURL: "/tmp/mic.wav", title: "Saved", status: .recording)
 
         await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        now = now.addingTimeInterval(42)
+        fixture.recordingService.elapsedOverride = 42
         await waitUntil { fixture.viewModel.elapsedTime == 42 }
 
         #expect(RecordingTimerView.displayedDuration(viewModel: fixture.viewModel, session: session) == 42)

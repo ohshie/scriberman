@@ -63,6 +63,9 @@ struct CaptureCoordinatorPauseTests {
             liveTranscriptionService: transcriber,
             audioSyncConfig: AudioSyncConfig(store: userDefaults)
         )
+        // The real writer reads the process's unified log on the main actor (about 3 s per call in a
+        // full test run), which stalls every main-actor test running alongside.
+        viewModel.writeSessionFailureLog = { _, _ in }
         let menuBarSettings = MenuBarSettings(userDefaults: userDefaults)
         viewModel.menuBarSettings = menuBarSettings
         let coordinator = CaptureCoordinator(
@@ -491,26 +494,17 @@ struct CaptureCoordinatorPauseTests {
     // MARK: - Elapsed time
 
     @Test
-    func elapsedTimeExcludesPauses() async throws {
+    func elapsedTimeIsTheSnapshotElapsedWhilePaused() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        var now = Date(timeIntervalSinceReferenceDate: 1_000)
-        fixture.viewModel.clock = { now }
         try await fixture.start()
-
-        now = now.addingTimeInterval(10)
+        fixture.recordingService.elapsedOverride = 10
         await waitUntil { fixture.viewModel.elapsedTime == 10 }
-        #expect(fixture.viewModel.elapsedTime == 10)
 
         _ = await fixture.coordinator.pause()
-        now = now.addingTimeInterval(30)
-        await settle()
-        #expect(fixture.viewModel.elapsedTime == 10)
-
-        _ = await fixture.coordinator.resume()
-        now = now.addingTimeInterval(5)
-        await waitUntil { fixture.viewModel.elapsedTime == 15 }
-        #expect(fixture.viewModel.elapsedTime == 15)
+        fixture.recordingService.elapsedOverride = 12
+        await waitUntil { fixture.viewModel.elapsedTime == 12 }
+        #expect(fixture.viewModel.elapsedTime == 12)
     }
 
     // MARK: - Meters
@@ -603,11 +597,16 @@ struct CaptureCoordinatorPauseTests {
         #expect(fixture.recordingService.captureHealthSnapshotCallCount > whilePaused + 1)
     }
 
+    /// Health is judged on a manual clock, so a slow main actor in a full test run cannot make the
+    /// frozen frames look stalled.
     @Test
     func aLongPauseDoesNotMakeTheMicrophoneLookStalledAtResume() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
         enableCaptureHealth(fixture, stallThreshold: 0.5)
+        fixture.viewModel.captureHealthEvaluationInterval = 0
+        var now = Date(timeIntervalSinceReferenceDate: 1_000)
+        fixture.viewModel.captureHealthClock = { now }
         // Frames advance while recording and stand still from the pause on.
         var frames: Int64 = 0
         var advancing = true
@@ -620,11 +619,14 @@ struct CaptureCoordinatorPauseTests {
 
         advancing = false
         _ = await fixture.coordinator.pause()
-        await settle(.seconds(1))
+        now = now.addingTimeInterval(60)
         _ = await fixture.coordinator.resume()
         let resumedAt = fixture.recordingService.captureHealthSnapshotCallCount
         await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= resumedAt + 5 }
-        await settle(.milliseconds(100))
+        // Still inside the threshold, counted from the resume.
+        now = now.addingTimeInterval(0.4)
+        let later = fixture.recordingService.captureHealthSnapshotCallCount
+        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= later + 5 }
 
         #expect(fixture.recordingService.restartAudioCaptureInPlaceCallCount == 0)
         #expect(fixture.viewModel.lastCaptureHealthEffect == .none)
@@ -676,10 +678,12 @@ struct CaptureCoordinatorPauseTests {
     func theIdlePromptAppearsDuringAPauseAndAResumeClosesIt(allIdle: Bool) async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        let rules = idleSettings(threshold: 0.4, allIdle: allIdle)
+        // Long enough that a slow snapshot after the resume still sees the resume as recent.
+        let rules = idleSettings(threshold: 30, allIdle: allIdle)
         fixture.viewModel.idlePromptPreferencesProvider = { rules }
-        // Both sources were last active at the start; nothing heard while paused counts.
-        let startedAt = Date()
+        // Both sources were last active at the start, an hour ago; nothing heard while paused counts.
+        let startedAt = Date().addingTimeInterval(-3_600)
+        fixture.recordingService.startedAtOverride = startedAt
         fixture.recordingService.activityTimestampsOverride = (startedAt, startedAt)
         try await fixture.start(app: true)
         _ = await fixture.coordinator.pause()
@@ -692,6 +696,20 @@ struct CaptureCoordinatorPauseTests {
         #expect(!fixture.viewModel.isIdlePromptVisible)
         await settle(.milliseconds(200))
         #expect(!fixture.viewModel.isIdlePromptVisible)
+    }
+
+    /// With no activity on either source, idleness counts from the snapshot's start time.
+    @Test
+    func theIdlePromptMeasuresIdlenessFromTheSnapshotStartTime() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let rules = idleSettings(threshold: 600)
+        fixture.viewModel.idlePromptPreferencesProvider = { rules }
+        fixture.recordingService.startedAtOverride = Date().addingTimeInterval(-3_600)
+        try await fixture.start(app: true)
+
+        await waitUntil { fixture.viewModel.isIdlePromptVisible }
+        #expect(fixture.viewModel.isIdlePromptVisible)
     }
 
     @Test
