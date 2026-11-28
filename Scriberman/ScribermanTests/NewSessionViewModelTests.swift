@@ -569,7 +569,6 @@ struct NewSessionViewModelTests {
         fixture.recordingService.isRecordingOverride = true
         let now = Date(timeIntervalSinceReferenceDate: 1_000)
         fixture.viewModel.clock = { now }
-        fixture.viewModel.captureHealthEvaluationInterval = .infinity
 
         await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
         await transcriber.waitUntilStarted()
@@ -586,7 +585,6 @@ struct NewSessionViewModelTests {
             _ = viewModel.unsavedTranscriptSegmentCount
             _ = viewModel.recordAppAudio
             _ = viewModel.recordScreen
-            _ = viewModel.lastCaptureHealthEffect
         }
 
         await confirmTicks(fixture)
@@ -1545,251 +1543,65 @@ struct NewSessionViewModelTests {
         #expect(presentations == [false])
     }
 
-    // MARK: - Capture health (observation only)
+    // MARK: - Capture loss
 
-    /// Health is sampled repeatedly for the life of the recording, not once near the start.
+    /// A recording the service failed is presented the way a failed start is, and its session is
+    /// kept as recorded.
     @Test
     @MainActor
-    func testCaptureHealthIsEvaluatedRepeatedlyWhileRecording() async {
+    func testAFailedEndingPresentsTheCaptureLossFailure() async throws {
         let fixture = makeFixture()
         defer { fixture.cleanup() }
         fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
         fixture.recordingService.isRecordingOverride = true
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= 3 }
-
-        #expect(fixture.recordingService.captureHealthSnapshotCallCount >= 3)
-    }
-
-    /// Frames that keep advancing are never judged unhealthy, however long the recording runs.
-    @Test
-    @MainActor
-    func testAdvancingCaptureIsNeverJudgedUnhealthy() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 0.02,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
+        let stopped = RecordingSession(
+            createdAt: .now, duration: 8, micAudioURL: "/tmp/mic.wav", title: "Interrupted", status: .recorded
         )
-        fixture.recordingService.captureHealthSnapshotQueue = (1...40).map {
-            CaptureHealthMonitor.Snapshot(micFrames: Int64($0) * 960, appFrames: nil)
+        fixture.context.insert(stopped)
+        try fixture.context.save()
+        fixture.recordingService.startReturns = stopped.id
+        var presentations: [Bool] = []
+        fixture.viewModel.onRecordingStartFailurePresentationChanged = { presentations.append($0) }
+        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
+        await waitUntil { fixture.recordingService.subscriberCount > 0 }
+
+        fixture.recordingService.sendEnding(RecordingEnding(sessionID: stopped.id, reason: .failed(.restartsExhausted)))
+        fixture.recordingService.isRecordingOverride = false
+        await waitUntil { fixture.viewModel.didFailToStartRecording }
+
+        #expect(fixture.viewModel.didFailToStartRecording)
+        #expect(fixture.viewModel.failedStartSessionID == stopped.id)
+        #expect(presentations == [true])
+        #expect(fixture.viewModel.state == .idle)
+        // Kept for finalization, not marked failed as a start that captured nothing is.
+        let sessions = try fixture.context.fetch(FetchDescriptor<RecordingSession>())
+        #expect(sessions.contains { $0.id == stopped.id })
+        if case .error = stopped.status {
+            Issue.record("a recording that captured audio must not be finalized as an error")
         }
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= 10 }
-
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .none)
-        #expect(!fixture.viewModel.wasCaptureInterrupted)
     }
 
-    /// Capture that stops mid-recording is detected — the case the start safety net cannot see,
-    /// because it verifies once and never looks again.
+    /// A requested ending is not a failure.
     @Test
     @MainActor
-    func testStalledCaptureIsDetectedMidRecording() async {
+    func testARequestedEndingPresentsNoFailure() async throws {
         let fixture = makeFixture()
         defer { fixture.cleanup() }
         fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
         fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 0.05,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
-        )
-        // A single snapshot is returned for every call, so the frame count never advances.
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-
+        var presentations: [Bool] = []
+        fixture.viewModel.onRecordingStartFailurePresentationChanged = { presentations.append($0) }
         _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.lastCaptureHealthEffect == .restart }
+        await waitUntil { fixture.recordingService.subscriberCount > 0 }
 
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .restart)
-    }
+        let id = fixture.recordingService.startReturns
+        fixture.recordingService.sendEnding(RecordingEnding(sessionID: id, reason: .requested))
+        fixture.recordingService.isRecordingOverride = false
+        await waitUntil { fixture.viewModel.state == .idle }
 
-    /// Detection must not act yet. Recovery ships in a later step, behind a flag, so this stage can
-    /// be validated against real recordings without anything tearing capture down.
-    @Test
-    @MainActor
-    func testDetectionDoesNotActWhileObservationOnly() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 0.05,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
-        )
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-        // Healthy at start, so any restart observed could only have come from capture health.
-        fixture.recordingService.frameCountQueue = [(mic: 512, app: nil)]
-        fixture.audioSyncStore.set(false, forKey: AudioSyncConfig.FlagDefinitions.shipped.captureHealthRecovery.key)
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        // Turned on after the recording started: this recording keeps the value it started with.
-        fixture.audioSyncStore.set(true, forKey: AudioSyncConfig.FlagDefinitions.shipped.captureHealthRecovery.key)
-        await waitUntil { fixture.viewModel.lastCaptureHealthEffect == .restart }
-        try? await Task.sleep(for: .milliseconds(100))
-
-        #expect(fixture.recordingService.restartAudioCaptureCallCount == 0)
-        #expect(fixture.recordingService.restartAudioCaptureInPlaceCallCount == 0)
+        #expect(fixture.viewModel.state == .idle)
         #expect(!fixture.viewModel.didFailToStartRecording)
-        if case .recording = fixture.viewModel.state {} else {
-            Issue.record("observation-only detection must leave the recording running")
-        }
-    }
-
-    /// A stream error is direct evidence and does not wait out the stall threshold.
-    @Test
-    @MainActor
-    func testReportedStreamFailureIsDetectedWithoutWaitingForAStall() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 3_600,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
-        )
-        // Frames keep advancing throughout; only the failure count says the stream died.
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 960, appFrames: nil, streamFailureCount: 0),
-            CaptureHealthMonitor.Snapshot(micFrames: 1_920, appFrames: nil, streamFailureCount: 1)
-        ]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.lastCaptureHealthEffect == .restart }
-
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .restart)
-    }
-
-    /// The injected threshold is honoured: a long one keeps a stalled source healthy.
-    @Test
-    @MainActor
-    func testLongStallThresholdDefersJudgement() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 3_600,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
-        )
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= 10 }
-
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .none)
-    }
-
-    /// App audio stalling on its own must not be judged a dead capture: under unified capture,
-    /// restarting for it would tear down a healthy microphone.
-    @Test
-    @MainActor
-    func testAppOnlyStallIsNotTreatedAsDeadCapture() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 0.05,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
-        )
-        fixture.recordingService.captureHealthSnapshotQueue = (1...40).map {
-            CaptureHealthMonitor.Snapshot(micFrames: Int64($0) * 960, appFrames: 960)
-        }
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= 12 }
-
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .none)
-    }
-
-    /// Stopping ends evaluation and clears the monitor, so the next recording starts from a clean
-    /// baseline rather than mid-stall.
-    @Test
-    @MainActor
-    func testStoppingEndsCaptureHealthEvaluation() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= 2 }
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
-
-        let countAfterStop = fixture.recordingService.captureHealthSnapshotCallCount
-        try? await Task.sleep(for: .milliseconds(100))
-
-        #expect(fixture.recordingService.captureHealthSnapshotCallCount == countAfterStop)
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .none)
-        #expect(!fixture.viewModel.wasCaptureInterrupted)
-    }
-
-    // MARK: - Capture health recovery
-
-    private func enableRecovery(
-        _ fixture: Fixture,
-        stallThreshold: TimeInterval = 0.05,
-        consecutiveRestartLimit: Int = 3
-    ) {
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        fixture.audioSyncStore.set(true, forKey: AudioSyncConfig.FlagDefinitions.shipped.captureHealthRecovery.key)
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: stallThreshold,
-            consecutiveRestartLimit: consecutiveRestartLimit,
-            totalRestartLimit: 10
-        )
-        fixture.recordingService.isRecordingOverride = true
-    }
-
-    /// The view model is created before the flag is turned on; the next recording still uses it.
-    @Test
-    @MainActor
-    func testRecoveryTurnedOnAfterViewModelCreationAppliesToTheNextRecording() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.audioSyncStore.set(false, forKey: AudioSyncConfig.FlagDefinitions.shipped.captureHealthRecovery.key)
-        enableRecovery(fixture)
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.restartAudioCaptureInPlaceCallCount >= 1 }
-
-        #expect(fixture.recordingService.restartAudioCaptureInPlaceCallCount >= 1)
+        #expect(presentations.isEmpty)
     }
 
     /// Each recording hands the recording service the flag values read when it started.
@@ -1816,138 +1628,6 @@ struct NewSessionViewModelTests {
         ])
     }
 
-    /// A stalled capture is restarted in place, not through the start path that overwrites the
-    /// audio files.
-    @Test
-    @MainActor
-    func testDeadCaptureIsRestartedInPlace() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        enableRecovery(fixture)
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.restartAudioCaptureInPlaceCallCount >= 1 }
-
-        #expect(fixture.recordingService.restartAudioCaptureInPlaceCallCount >= 1)
-        // The start path overwrites the files; it must never be the mid-session recovery.
-        #expect(fixture.recordingService.restartAudioCaptureCallCount == 0)
-    }
-
-    /// A restart that recovers keeps the recording running and the session untouched.
-    @Test
-    @MainActor
-    func testRecoveredRestartKeepsTheRecordingRunning() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        enableRecovery(fixture)
-        // Dead once, then producing frames again after the restart.
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil),
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ] + (1...40).map { CaptureHealthMonitor.Snapshot(micFrames: 512 + Int64($0) * 960, appFrames: nil) }
-
-        let sessionID = fixture.recordingService.startReturns
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.restartAudioCaptureInPlaceCallCount >= 1 }
-        try? await Task.sleep(for: .milliseconds(150))
-
-        #expect(!fixture.viewModel.didFailToStartRecording)
-        if case .recording = fixture.viewModel.state {} else {
-            Issue.record("a recovered restart must leave the recording running")
-        }
-        // No second session was created for the restart.
-        let sessions = (try? fixture.context.fetch(FetchDescriptor<RecordingSession>())) ?? []
-        #expect(sessions.filter { $0.id != sessionID }.isEmpty)
-    }
-
-    /// When restarts are exhausted the recording is stopped and reported — but finalized, not
-    /// discarded, because unlike a failed start it captured real audio.
-    @Test
-    @MainActor
-    func testExhaustedRestartsStopAndReportTheRecording() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        enableRecovery(fixture, consecutiveRestartLimit: 1)
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-        let stopped = RecordingSession(
-            createdAt: .now,
-            duration: 8,
-            micAudioURL: "/tmp/mic.wav",
-            title: "Interrupted",
-            status: .recorded
-        )
-        fixture.context.insert(stopped)
-        try? fixture.context.save()
-        fixture.recordingService.stopReturns = stopped.id
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.didFailToStartRecording }
-
-        #expect(fixture.viewModel.didFailToStartRecording)
-        if case .idle = fixture.viewModel.state {} else {
-            Issue.record("a recording stopped by capture loss must return to idle")
-        }
-        // Finalized through the normal stop path, so the audio it did capture survives. Unlike a
-        // failed start, the session is neither discarded nor marked `.error`.
-        let sessions = (try? fixture.context.fetch(FetchDescriptor<RecordingSession>())) ?? []
-        #expect(sessions.contains { $0.id == stopped.id })
-        if case .error = stopped.status {
-            Issue.record("a recording that captured audio must not be finalized as an error")
-        }
-    }
-
-    /// The failure is presented the same way a failed start is.
-    @Test
-    @MainActor
-    func testCaptureLossPresentsTheFailurePanel() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        enableRecovery(fixture, consecutiveRestartLimit: 1)
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-        var presentations: [Bool] = []
-        fixture.viewModel.onRecordingStartFailurePresentationChanged = { presentations.append($0) }
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { presentations.contains(true) }
-
-        #expect(presentations.contains(true))
-    }
-
-    /// The failure log of a recording stopped by capture health says so, with that recording's own
-    /// write-failure counts.
-    @Test
-    @MainActor
-    func testExhaustedRestartsWriteARestartsExhaustedFailureLogWithRealCounts() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        enableRecovery(fixture, consecutiveRestartLimit: 1)
-        var snapshot = CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: 7_495_680)
-        snapshot.micWriteFailures = 4
-        snapshot.appWriteFailures = 2
-        fixture.recordingService.captureHealthSnapshotQueue = [snapshot]
-        var written: [SessionFailureLogWriter.Failure] = []
-        fixture.viewModel.writeSessionFailureLog = { failure, _ in written.append(failure) }
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.didFailToStartRecording }
-
-        #expect(written.count == 1)
-        let failure = written.first
-        #expect(failure?.kind == .restartsExhausted)
-        #expect(failure?.micFrames == 512)
-        #expect(failure?.appFrames == 7_495_680)
-        #expect(failure?.micWriteFailures == 4)
-        #expect(failure?.appWriteFailures == 2)
-        #expect(failure?.restartAttempted == true)
-    }
-
     @Test
     @MainActor
     func testFailedStartWritesAStartVerificationFailureLogWithRealCounts() async {
@@ -1970,26 +1650,6 @@ struct NewSessionViewModelTests {
         #expect(failure?.micWriteFailures == 3)
         #expect(failure?.appWriteFailures == 1)
         #expect(failure?.restartAttempted == true)
-    }
-
-    /// A restart that will not start is not a recovery: the budget keeps counting and the
-    /// recording is eventually stopped rather than left running dead.
-    @Test
-    @MainActor
-    func testRestartThatDoesNotTakeStillExhaustsTheBudget() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        enableRecovery(fixture, consecutiveRestartLimit: 2)
-        fixture.recordingService.restartAudioCaptureInPlaceResult = false
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.didFailToStartRecording }
-
-        #expect(fixture.recordingService.restartAudioCaptureInPlaceCallCount == 2)
-        #expect(fixture.viewModel.didFailToStartRecording)
     }
 
     /// Capture ending behind the view model's back must return the UI to idle. This branch was

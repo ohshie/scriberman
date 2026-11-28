@@ -203,6 +203,14 @@ struct RecordingServicePauseTests {
         deinit { task?.cancel() }
     }
 
+    /// Every failure log the service wrote, oldest first.
+    private final class FailureLogs: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _written: [SessionFailureLogWriter.Failure] = []
+        var written: [SessionFailureLogWriter.Failure] { lock.withLock { _written } }
+        func write(_ failure: SessionFailureLogWriter.Failure) { lock.withLock { _written.append(failure) } }
+    }
+
     /// The sessions the service started, newest last.
     private final class Captures: @unchecked Sendable {
         private let lock = NSLock()
@@ -296,6 +304,8 @@ struct RecordingServicePauseTests {
         let suspender: Suspender
         let ticker: Ticker
         let pauseWait: PauseWait
+        let healthTicker: Ticker
+        let failureLogs: FailureLogs
         let finalizer: RecordingFinalizer
         let audio = AsyncStream<LiveAudioChunk>.makeStream()
         let liveClock = LiveCaptureClock()
@@ -372,11 +382,37 @@ struct RecordingServicePauseTests {
         }
 
         func remove() { try? FileManager.default.removeItem(at: workspace.rootURL) }
+
+        /// Runs one capture-health check and returns once the next wait began, or after 5 s.
+        func healthTick() async {
+            await waitForHealthWait()
+            let sleeps = healthTicker.requested.count
+            healthTicker.tick()
+            let deadline = Date().addingTimeInterval(5)
+            while healthTicker.requested.count == sleeps, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+        }
+
+        /// Runs a capture-health check that ends the loop.
+        func lastHealthTick() async {
+            await waitForHealthWait()
+            healthTicker.tick()
+        }
+
+        /// Waits until the capture-health loop waits for its next check, or 5 s.
+        func waitForHealthWait() async {
+            let deadline = Date().addingTimeInterval(5)
+            while !healthTicker.isSleeping, Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+        }
     }
 
     private func makeFixture(
         permissionError: RecordingError? = nil,
-        mixdown: any RecordingMixdownCoordinating = NoMixdown()
+        mixdown: any RecordingMixdownCoordinating = NoMixdown(),
+        health: CaptureHealthMonitor.Configuration = .default
     ) async throws -> Fixture {
         let workspace = Workspace(
             rootURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -394,6 +430,8 @@ struct RecordingServicePauseTests {
         let hardware = FakeHardware()
         let ticker = Ticker()
         let pauseWait = PauseWait()
+        let healthTicker = Ticker()
+        let failureLogs = FailureLogs()
         let finalizer = RecordingFinalizer(mixdownCoordinator: mixdown, screenVideoMuxer: NoMux())
         let service = RecordingService(
             workspaceService: workspaceService,
@@ -411,11 +449,15 @@ struct RecordingServicePauseTests {
             hostNow: { time.host },
             captureSessionStarter: { try await captures.start($0) },
             snapshotSleep: { try await ticker.sleep($0) },
-            pauseWaitSleep: { try await pauseWait.sleep($0) }
+            pauseWaitSleep: { try await pauseWait.sleep($0) },
+            captureHealthConfiguration: health,
+            captureHealthSleep: { try await healthTicker.sleep($0) },
+            writeSessionFailureLog: { failure, _ in failureLogs.write(failure) }
         )
         return Fixture(
             service: service, container: container, workspace: workspace, time: time, captures: captures,
-            hardware: hardware, suspender: suspender, ticker: ticker, pauseWait: pauseWait, finalizer: finalizer
+            hardware: hardware, suspender: suspender, ticker: ticker, pauseWait: pauseWait,
+            healthTicker: healthTicker, failureLogs: failureLogs, finalizer: finalizer
         )
     }
 
@@ -2420,3 +2462,299 @@ extension RecordingServicePauseTests {
         #expect(recorder.phases == [.paused, .recording, .stopping, .idle])
     }
 }
+
+// MARK: - Capture health
+
+extension RecordingServicePauseTests {
+    private static func health(
+        stallThreshold: TimeInterval = 1, consecutiveRestartLimit: Int = 3, totalRestartLimit: Int = 10
+    ) -> CaptureHealthMonitor.Configuration {
+        CaptureHealthMonitor.Configuration(
+            stallThreshold: stallThreshold,
+            consecutiveRestartLimit: consecutiveRestartLimit,
+            totalRestartLimit: totalRestartLimit
+        )
+    }
+
+    @Test(arguments: Source.allCases)
+    func aStalledMicrophoneIsRestartedInPlaceWithNoLostFrames(source: Source) async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1))
+        defer { fixture.remove() }
+        _ = try await fixture.start(appProcessID: source.pid)
+        let original = try #require(fixture.captures.unified.last)
+        try fixture.sendUnified(Self.before, to: original)
+        await fixture.healthTick()
+        fixture.time.advance(ms: 1_100)
+
+        await fixture.healthTick()
+
+        #expect(fixture.captures.unified.count == 2)
+        let replacement = try #require(fixture.captures.unified.last)
+        try fixture.sendUnified(Self.after, to: replacement)
+        let id = try #require(await fixture.service.stop())
+        let session = try fixture.session(id)
+        let expected = run(Self.before, 1) + run(Self.after, 1)
+        #expect(try samples(session.micAudioURL) == expected)
+        if source == .micAndApp { #expect(try samples(session.appAudioURL) == expected) }
+        #expect(session.captureInterruptionCount == 1)
+    }
+
+    @Test
+    func exhaustedRestartsFailStopWithTheSessionSavedAndTheFailureLogWritten() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1, consecutiveRestartLimit: 1))
+        defer { fixture.remove() }
+        let startedAt = fixture.time.date
+        let id = try await fixture.start(appProcessID: 1)
+        let service = fixture.service
+        let recorder = SnapshotRecorder(await service.events(), onEnding: { ending in
+            // The session is saved and its finalization scheduled before the ending is sent.
+            let saved = try? RecordingSession.fetch(id: id, in: ModelContext(fixture.container))
+            #expect(saved?.status == .recorded)
+        })
+        try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
+        await fixture.healthTick()
+        fixture.time.advance(ms: 1_100)
+        await fixture.healthTick()
+        #expect(fixture.captures.unified.count == 2)
+
+        try #require(fixture.captures.unified.last).handleStreamStoppedForTesting(StubFailure())
+        await waitForStreamFailures(1, on: service)
+        await fixture.lastHealthTick()
+
+        #expect(await eventually { recorder.endings.count == 1 })
+        #expect(recorder.endings == [RecordingEnding(sessionID: id, reason: .failed(.restartsExhausted))])
+        #expect(await eventually { recorder.phases.last == .idle })
+        #expect(await service.isRecording() == false)
+        #expect(fixture.captures.liveSessionCount == 0)
+        let session = try fixture.session(id)
+        #expect(session.status == .recorded)
+        #expect(session.captureInterruptionCount == 1)
+        #expect(try samples(session.micAudioURL) == run(Self.before, 1))
+
+        let failure = try #require(fixture.failureLogs.written.first)
+        #expect(fixture.failureLogs.written.count == 1)
+        #expect(failure.kind == .restartsExhausted)
+        #expect(failure.sessionID == id)
+        #expect(failure.startedAt == startedAt)
+        #expect(failure.micFrames == 960)
+        #expect(failure.appFrames == 960)
+        #expect(failure.micWriteFailures == 0)
+        #expect(failure.appWriteFailures == 0)
+        #expect(failure.restartAttempted)
+        #expect(failure.lastError == StubFailure().localizedDescription)
+    }
+
+    @Test
+    func withRecoveryOffAStallIsNeitherRestartedNorStopped() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1, consecutiveRestartLimit: 1))
+        defer { fixture.remove() }
+        _ = try await fixture.start(recovery: false)
+        try fixture.sendMic(Self.before)
+        await fixture.healthTick()
+        for _ in 0..<3 {
+            fixture.time.advance(ms: 1_100)
+            await fixture.healthTick()
+        }
+
+        #expect(fixture.captures.unified.count == 1)
+        #expect(await fixture.service.isRecording())
+        #expect(fixture.failureLogs.written.isEmpty)
+        _ = await fixture.service.stop()
+    }
+
+    @Test
+    func aStreamFailureIsRestartedWithoutWaitingForAStall() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 3_600))
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        await fixture.healthTick()
+        try #require(fixture.captures.unified.last).handleStreamStoppedForTesting(StubFailure())
+        await waitForStreamFailures(1, on: fixture.service)
+
+        await fixture.healthTick()
+
+        #expect(fixture.captures.unified.count == 2)
+        _ = await fixture.service.stop()
+    }
+
+    @Test
+    func microphoneAudioThatKeepsArrivingIsNeverRestarted() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1))
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        for _ in 0..<10 {
+            for _ in 0..<50 { try fixture.sendMic(Self.before) }
+            await fixture.healthTick()
+        }
+
+        #expect(fixture.captures.unified.count == 1)
+        _ = await fixture.service.stop()
+    }
+
+    @Test
+    func healthIsNotJudgedWhilePaused() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1, consecutiveRestartLimit: 1))
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        await fixture.healthTick()
+        await fixture.service.pause()
+        for _ in 0..<5 {
+            fixture.time.advance(ms: 1_100)
+            await fixture.healthTick()
+        }
+
+        #expect(fixture.captures.unified.count == 1)
+        #expect(await fixture.service.isPaused())
+        _ = await fixture.service.stop()
+    }
+
+    /// No frames are written during a pause, so the time it lasted is not a stall.
+    @Test
+    func aLongPauseDoesNotMakeTheMicrophoneLookStalledAtResume() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1))
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        await fixture.healthTick()
+        await fixture.service.pause()
+        fixture.time.advance(ms: 5_000)
+        // Still delivering during the pause, so the resume does not restart it.
+        try fixture.sendMic(Self.paused)
+        try await fixture.service.resume()
+
+        await fixture.healthTick()
+
+        #expect(fixture.captures.unified.count == 1)
+        _ = await fixture.service.stop()
+    }
+
+    /// The resume check uses the same stall rule and configuration as the health loop.
+    @Test
+    func resumeJudgesAStalledMicrophoneByTheInjectedThreshold() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1))
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        await fixture.service.pause()
+        fixture.time.advance(ms: 1_500)
+
+        try await fixture.service.resume()
+
+        #expect(fixture.captures.unified.count == 2)
+        _ = await fixture.service.stop()
+    }
+
+    @Test
+    func aMicrophoneStallRightAfterARemovalGetsAGracePeriodBeforeARestart() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1))
+        defer { fixture.remove() }
+        _ = try await fixture.start(micDeviceID: 2, preferredMic: "device-b")
+        try fixture.sendMic(Self.before)
+        await fixture.healthTick()
+        fixture.hardware.unplug("device-b")
+        await fixture.service.simulateHardwareChangeForTesting()
+
+        fixture.time.advance(ms: 1_100)
+        await fixture.healthTick()
+        fixture.time.advance(ms: 4_000)
+        await fixture.healthTick()
+        #expect(fixture.captures.unified.count == 1)
+
+        fixture.time.advance(ms: 1_100)
+        await fixture.healthTick()
+        #expect(fixture.captures.unified.count == 2)
+        _ = await fixture.service.stop()
+    }
+
+    /// App frames do not reset the microphone's own restart limit, so a dead microphone with live
+    /// app audio still fail-stops.
+    @Test
+    func aDeadMicrophoneWithLiveAppAudioFailStopsAtItsOwnRestartLimit() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1, consecutiveRestartLimit: 2))
+        defer { fixture.remove() }
+        let id = try await fixture.start(appProcessID: 1)
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
+        await fixture.healthTick()
+        for restarts in 1...2 {
+            for _ in 0..<55 { try fixture.sendUnifiedAppOnly(Self.after, to: try #require(fixture.captures.unified.last)) }
+            await fixture.healthTick()
+            #expect(fixture.captures.unified.count == restarts + 1)
+        }
+
+        for _ in 0..<55 { try fixture.sendUnifiedAppOnly(Self.after, to: try #require(fixture.captures.unified.last)) }
+        await fixture.lastHealthTick()
+
+        #expect(await eventually { recorder.endings.count == 1 })
+        #expect(recorder.endings.first == RecordingEnding(sessionID: id, reason: .failed(.restartsExhausted)))
+        #expect(fixture.captures.unified.count == 3)
+    }
+
+    /// A restart that will not start is not a recovery: the budget keeps counting.
+    @Test
+    func restartsThatDoNotTakeStillExhaustTheBudget() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1, consecutiveRestartLimit: 2))
+        defer { fixture.remove() }
+        let id = try await fixture.start()
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        try fixture.sendMic(Self.before)
+        await fixture.healthTick()
+        fixture.captures.failStarts(2)
+        for attempts in 1...2 {
+            fixture.time.advance(ms: 1_100)
+            await fixture.healthTick()
+            #expect(fixture.captures.unified.count == attempts + 1)
+        }
+
+        fixture.time.advance(ms: 1_100)
+        await fixture.lastHealthTick()
+
+        #expect(await eventually { recorder.endings.count == 1 })
+        #expect(recorder.endings.first == RecordingEnding(sessionID: id, reason: .failed(.restartsExhausted)))
+        #expect(try fixture.session(id).status == .recorded)
+    }
+
+    /// A stop ends the checks, and the next recording is judged from a fresh start.
+    @Test
+    func theNextRecordingIsJudgedFromAFreshStart() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1))
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        await fixture.healthTick()
+        _ = await fixture.service.stop()
+        #expect(await eventually { !fixture.healthTicker.isSleeping })
+
+        fixture.time.advance(ms: 10_000)
+        _ = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        await fixture.healthTick()
+
+        #expect(fixture.captures.unified.count == 2)
+        _ = await fixture.service.stop()
+    }
+
+    /// A stream failure the resume already restarted for is not restarted for again.
+    @Test
+    func aFailureTheResumeHandledIsNotRestartedForAgain() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 60))
+        defer { fixture.remove() }
+        _ = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        await fixture.healthTick()
+        await fixture.service.pause()
+        try #require(fixture.captures.unified.last).handleStreamStoppedForTesting(StubFailure())
+        await waitForStreamFailures(1, on: fixture.service)
+        try await fixture.service.resume()
+        #expect(fixture.captures.unified.count == 2)
+
+        try fixture.sendMic(Self.after)
+        await fixture.healthTick()
+
+        #expect(fixture.captures.unified.count == 2)
+        _ = await fixture.service.stop()
+    }
+}
+

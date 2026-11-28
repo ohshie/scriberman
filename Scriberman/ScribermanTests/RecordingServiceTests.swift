@@ -19,7 +19,9 @@ final class RecordingServiceTests {
             configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         let service = RecordingService(workspaceService: MockWorkspaceService(), modelContainer: container,
             hardware: MockRecoveryAudioDeviceHardware(),
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
         let audio = AsyncStream<LiveAudioChunk>.makeStream()
         await service.setRecordingStateForTesting(isRecording: isRecording, liveAudioContinuation: audio.continuation)
@@ -50,7 +52,7 @@ final class RecordingServiceTests {
                 if calls.callCount == 1 {
                     if case .unified(let session) = start { try await session.start(stream: stream) }
                 } else { try await CaptureStartProbe().start(start) }
-            })
+            }, captureHealthSleep: RecordingService.healthChecksNever, writeSessionFailureLog: RecordingService.failureLogDiscarded)
         let suite = "StopDuringStart-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -105,7 +107,7 @@ final class RecordingServiceTests {
                 await gate.markStopStarted()
                 await gate.waitUntilReleased()
             }, scopedAccessStarter: { _ in true }, scopedAccessStopper: { _ in },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) })
+            captureSessionStarter: { try await CaptureStartProbe().start($0) }, captureHealthSleep: RecordingService.healthChecksNever, writeSessionFailureLog: RecordingService.failureLogDiscarded)
         let start = Task { try? await service.startRecording(in: workspace) }
         await gate.waitUntilStopStarts()
         // Stop must cancel even before there is a stream to stop.
@@ -131,7 +133,7 @@ final class RecordingServiceTests {
             captureSessionStarter: { start in
                 try await CaptureStartProbe().start(start)
                 throw StubUnifiedStreamError()
-            })
+            }, captureHealthSleep: RecordingService.healthChecksNever, writeSessionFailureLog: RecordingService.failureLogDiscarded)
         do {
             _ = try await service.startRecording(in: workspace, appProcessID: unified ? 1234 : nil)
             Issue.record("Expected failed start")
@@ -168,7 +170,7 @@ final class RecordingServiceTests {
                 if calls.callCount == 1 {
                     if case .unified(let session) = start { try await session.start(stream: stream) }
                 } else { try await CaptureStartProbe().start(start) }
-            })
+            }, captureHealthSleep: RecordingService.healthChecksNever, writeSessionFailureLog: RecordingService.failureLogDiscarded)
         let start = Task { try? await service.startRecording(in: workspace, appProcessID: unified ? 1234 : nil) }
         #expect(await captureCallEventually { stream.blockedCallCount > 0 })
         #expect(await service.stop() == nil)
@@ -201,7 +203,7 @@ final class RecordingServiceTests {
             screenVideoMuxer: MockScreenVideoMuxer(), permissionChecker: {},
             scopedAccessStarter: { _ in true }, scopedAccessStopper: { _ in },
             screenCaptureSessionFactory: { video },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) })
+            captureSessionStarter: { try await CaptureStartProbe().start($0) }, captureHealthSleep: RecordingService.healthChecksNever, writeSessionFailureLog: RecordingService.failureLogDiscarded)
         let start = Task { try? await service.startRecording(in: workspace, captureDisplayID: 1) }
         await gate.waitUntilStopStarts()
         _ = await service.stop()
@@ -237,12 +239,18 @@ final class RecordingServiceTests {
                     session.micHandler.processSampleBufferForTesting(sample)
                     if unified { session.appHandler.processSampleBufferForTesting(sample) }
                 }
-            })
+            }, captureHealthSleep: RecordingService.healthChecksNever, writeSessionFailureLog: RecordingService.failureLogDiscarded)
         let id = try await service.startRecording(in: workspace, appProcessID: unified ? 1234 : nil)
         let completed = CallCompletion()
         let stop = Task { let result = await service.stop(); completed.finish(); return result }
-        try await Task.sleep(for: .seconds(2))
+        // The stream stop stays hung until released below, so a stop that returns at all returned
+        // before it. Polled rather than slept, so a busy test run cannot miss it.
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !completed.completed, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(completed.completed)
+        #expect(stream.blockedCallCount > 0)
         stream.release()
         #expect(await stop.value == id)
         let saved = try fetchRecordingSession(id: id, from: ModelContext(container))
@@ -362,7 +370,9 @@ final class RecordingServiceTests {
             workspaceService: workspaceService,
             modelContainer: container,
             hardware: MockRecoveryAudioDeviceHardware(),
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         let context = ModelContext(container)
@@ -411,7 +421,9 @@ final class RecordingServiceTests {
             workspaceService: MockWorkspaceService(),
             modelContainer: container,
             hardware: MockRecoveryAudioDeviceHardware(),
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         let result = await service.stop()
@@ -429,7 +441,9 @@ final class RecordingServiceTests {
             workspaceService: MockWorkspaceService(),
             modelContainer: container,
             hardware: MockRecoveryAudioDeviceHardware(),
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         await service.captureMicStartHostTimeIfNeeded(HostNanoseconds(nanoseconds: 1_000))
@@ -469,7 +483,9 @@ final class RecordingServiceTests {
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
             screenCaptureSessionFactory: { factoryProbe.makeSession() },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         _ = try await service.startRecording(
@@ -513,7 +529,9 @@ final class RecordingServiceTests {
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
             screenCaptureSessionFactory: { factoryProbe.makeSession() },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         _ = try await service.startRecording(
@@ -579,7 +597,9 @@ final class RecordingServiceTests {
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
             now: { Self.march28At1430 },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         let firstID = try await service.startRecording(in: workspace, title: "First")
@@ -638,7 +658,9 @@ final class RecordingServiceTests {
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
             screenCaptureSessionFactory: { factoryProbe.makeSession() },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         _ = try await service.startRecording(
@@ -694,7 +716,9 @@ final class RecordingServiceTests {
             },
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         let firstStart = Task { try await service.startRecording(in: workspace, title: "First") }
@@ -749,7 +773,9 @@ final class RecordingServiceTests {
                 }
                 try TagService().applyDefaultTag(to: session, in: context)
             },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         var firstError: RecordingError?
@@ -797,7 +823,9 @@ final class RecordingServiceTests {
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
             screenCaptureSessionFactory: { factoryProbe.makeSession() },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         _ = try await service.startRecording(
@@ -852,7 +880,9 @@ final class RecordingServiceTests {
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
             screenCaptureSessionFactory: { factoryProbe.makeSession() },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         _ = try await service.startRecording(
@@ -908,7 +938,9 @@ final class RecordingServiceTests {
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
             screenCaptureSessionFactory: { factoryProbe.makeSession() },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         let sessionID = try await service.startRecording(
@@ -948,7 +980,9 @@ final class RecordingServiceTests {
             permissionChecker: {},
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         let createdAt = Date(timeIntervalSince1970: 1_743_171_000)
@@ -997,7 +1031,9 @@ final class RecordingServiceTests {
             workspaceService: workspaceService,
             modelContainer: container,
             hardware: MockRecoveryAudioDeviceHardware(),
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         let customTitle = "My Custom Title"
@@ -1059,7 +1095,9 @@ final class RecordingServiceTests {
             modelContainer: container,
             hardware: MockRecoveryAudioDeviceHardware(),
             mixdownCoordinator: mixdownCoordinator,
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         let recordingCreatedAt = Date().addingTimeInterval(-5)
@@ -1125,7 +1163,9 @@ final class RecordingServiceTests {
             workspaceService: MockWorkspaceService(),
             modelContainer: container,
             hardware: MockRecoveryAudioDeviceHardware(),
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
 
         let recordingCreatedAt = Date(timeIntervalSince1970: 1_743_171_000)
@@ -1192,7 +1232,9 @@ final class RecordingServiceTests {
             permissionChecker: {},
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
         return (service, workspace, hardware)
     }
@@ -1305,7 +1347,9 @@ final class RecordingServiceTests {
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
             screenCaptureSessionFactory: { factoryProbe.makeSession() },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
     }
 
@@ -1361,7 +1405,9 @@ final class RecordingServiceTests {
             permissionChecker: {},
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
     }
 
@@ -1654,7 +1700,9 @@ final class RecordingServiceTests {
             scopedAccessStarter: { _ in true },
             scopedAccessStopper: { _ in },
             screenCaptureSessionFactory: { screenSession },
-            captureSessionStarter: { try await captureStarts.start($0) }
+            captureSessionStarter: { try await captureStarts.start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
         return (service, container, workspace, captureStarts, mixdownCoordinator, screenVideoMuxer)
     }
@@ -1975,7 +2023,9 @@ final class RecordingServiceTests {
             workspaceService: MockWorkspaceService(),
             modelContainer: modelContainer,
             hardware: hardware,
-            captureSessionStarter: { try await CaptureStartProbe().start($0) }
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
         return (service, workspace, hardware)
     }

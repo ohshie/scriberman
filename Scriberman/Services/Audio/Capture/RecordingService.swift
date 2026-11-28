@@ -98,11 +98,16 @@ actor RecordingService: RecordingServiceProtocol {
     typealias CaptureSessionStarter = @Sendable (CaptureSessionStart) async throws -> Void
     /// Waits between two snapshots. Injected so tests can tick snapshots by hand.
     typealias SnapshotSleep = @Sendable (Duration) async throws -> Void
+    /// Writes a session's failure log. It reads the unified log and takes seconds, so the service
+    /// calls it off its own executor.
+    typealias FailureLogWriter = @Sendable (SessionFailureLogWriter.Failure, Workspace) -> Void
 
     /// How often a snapshot is sent while the phase is not idle.
     static let snapshotInterval: Duration = .milliseconds(50)
     /// How often a pause checks for the first microphone audio while it waits for it.
     static let pauseWaitInterval: Duration = .milliseconds(20)
+    /// How often capture health is checked. Far finer than a stall threshold measured in seconds.
+    static let captureHealthInterval: Duration = .seconds(1)
 
     private let workspaceService: WorkspaceServiceProtocol
     private let modelContainer: ModelContainer
@@ -123,6 +128,9 @@ actor RecordingService: RecordingServiceProtocol {
     private let startCaptureSession: CaptureSessionStarter
     private let snapshotSleep: SnapshotSleep
     private let pauseWaitSleep: SnapshotSleep
+    private let captureHealthConfiguration: CaptureHealthMonitor.Configuration
+    private let captureHealthSleep: SnapshotSleep
+    private let writeSessionFailureLog: FailureLogWriter
     private var snapshotSubscribers: [UUID: RecordingEventMailbox] = [:]
     /// The phase of the last snapshot sent on a phase change.
     private var publishedPhase: RecordingPhase = .idle
@@ -162,6 +170,8 @@ actor RecordingService: RecordingServiceProtocol {
     private var micFileURL: URL?
     private var hasScopedRecordingAccess = false
     private var recordingWorkspaceRootURL: URL?
+    /// The workspace the current recording was started in. Its failure log is written there.
+    private var recordingWorkspace: Workspace?
     private var activeCapturedAppName: String?
     private var pendingTitle: String?
     private var unifiedCaptureSession: UnifiedCaptureSession?
@@ -225,6 +235,11 @@ actor RecordingService: RecordingServiceProtocol {
     /// grace period. Capture-health restarts are not transitions.
     private var lastMicTransition: CaptureHealthMonitor.MicTransition?
     private var micTransitionCount = 0
+    /// Judges capture health for the current recording. Made at each start with the injected
+    /// configuration.
+    private var captureHealthMonitor = CaptureHealthMonitor()
+    /// Checks capture health once per `captureHealthInterval` while a recording runs.
+    private var captureHealthLoop: Task<Void, Never>?
     /// The device the current target resolved to when its first buffer arrived.
     private var capturedMicDevice: CapturedMicDevice?
     /// True from a switch request until capture is aimed at a new target, or the switch failed
@@ -308,10 +323,16 @@ actor RecordingService: RecordingServiceProtocol {
             }
         },
         snapshotSleep: @escaping SnapshotSleep = { try await Task.sleep(for: $0) },
-        pauseWaitSleep: @escaping SnapshotSleep = { try await Task.sleep(for: $0) }
+        pauseWaitSleep: @escaping SnapshotSleep = { try await Task.sleep(for: $0) },
+        captureHealthConfiguration: CaptureHealthMonitor.Configuration = .default,
+        captureHealthSleep: @escaping SnapshotSleep = { try await Task.sleep(for: $0) },
+        writeSessionFailureLog: @escaping FailureLogWriter = { SessionFailureLogWriter().write($0, in: $1) }
     ) {
         self.snapshotSleep = snapshotSleep
         self.pauseWaitSleep = pauseWaitSleep
+        self.captureHealthConfiguration = captureHealthConfiguration
+        self.captureHealthSleep = captureHealthSleep
+        self.writeSessionFailureLog = writeSessionFailureLog
         self.workspaceService = workspaceService
         self.modelContainer = modelContainer
         self.hardware = hardware
@@ -475,6 +496,10 @@ actor RecordingService: RecordingServiceProtocol {
     ///
     /// App counts are absent for a microphone-only recording.
     func captureFrameCounts() async -> (mic: Int64?, app: Int64?, micWriteFailures: Int, appWriteFailures: Int) {
+        currentFrameCounts()
+    }
+
+    private func currentFrameCounts() -> (mic: Int64?, app: Int64?, micWriteFailures: Int, appWriteFailures: Int) {
         (unifiedCaptureSession?.micFramesWritten ?? 0,
          appAudioURL == nil ? nil : unifiedCaptureSession?.appFramesWritten,
          unifiedCaptureSession?.micWriteFailureCount ?? 0,
@@ -632,7 +657,12 @@ actor RecordingService: RecordingServiceProtocol {
     }
 
     func captureHealthSnapshot() async -> CaptureHealthMonitor.Snapshot {
-        let counts = await captureFrameCounts()
+        currentCaptureHealthSnapshot()
+    }
+
+    /// Synchronous, so a check that takes it judges it before a pause or stop can run.
+    private func currentCaptureHealthSnapshot() -> CaptureHealthMonitor.Snapshot {
+        let counts = currentFrameCounts()
         var snapshot = CaptureHealthMonitor.Snapshot(
             micFrames: counts.mic,
             appFrames: counts.app,
@@ -907,6 +937,7 @@ actor RecordingService: RecordingServiceProtocol {
 
         hasScopedRecordingAccess = true
         recordingWorkspaceRootURL = workspace.rootURL
+        recordingWorkspace = workspace
 
         do {
             let recordingCreatedAt = now()
@@ -1021,6 +1052,7 @@ actor RecordingService: RecordingServiceProtocol {
             registerMicHardwareListeners()
             failedStartMicDevice = nil
             didStart = true
+            startCaptureHealthLoop()
             // A device removed or returned while capture started is not seen by the listeners,
             // which start only now.
             await requestMicRetarget(reason: .start)
@@ -1055,6 +1087,11 @@ actor RecordingService: RecordingServiceProtocol {
 #if DEBUG
         stopRecordingCallCount += 1
 #endif
+        return await stop(reason: .requested)
+    }
+
+    /// Stops as `stop()` does. The ending carries `reason` when this call is the one that stops.
+    private func stop(reason: RecordingEnding.Reason) async -> UUID? {
         await cancelPause()
         if let resumeTask {
             _ = await resumeTask.value
@@ -1079,27 +1116,29 @@ actor RecordingService: RecordingServiceProtocol {
         case .stopping(let teardown):
             return await teardown.value
         case .recording:
+            captureHealthLoop?.cancel()
+            captureHealthLoop = nil
             // Closed before the first suspension, so nothing captured from here on is admitted
             // while the capture queues drain.
             recordingStopRequestedAt = now()
             captureGates.clock.close(at: hostNow)
             pendingCaptureSession?.invalidateOutputs()
             captureStartTask?.cancel()
-            let teardown = Task { await self.finalizeActiveRecording() }
+            let teardown = Task { await self.finalizeActiveRecording(reason: reason) }
             lifecycleState = .stopping(teardown)
             return await teardown.value
         }
     }
 
     /// Saves the recording, schedules its finalization and sends the ending, then goes idle.
-    private func finalizeActiveRecording() async -> UUID? {
+    private func finalizeActiveRecording(reason: RecordingEnding.Reason) async -> UUID? {
         defer {
             audioLevelValue = 0
             lifecycleState = .idle
             releaseRecordingScopeIfNeeded()
         }
         let sessionID = await saveAndScheduleFinalization()
-        send(.ending(RecordingEnding(sessionID: sessionID, reason: .requested)))
+        send(.ending(RecordingEnding(sessionID: sessionID, reason: reason)))
         return sessionID
     }
 
@@ -1285,6 +1324,115 @@ actor RecordingService: RecordingServiceProtocol {
         return max(0, wall - timeline.pausedSeconds(until: hostNow()))
     }
 
+    // MARK: - Capture health
+
+    private func startCaptureHealthLoop() {
+        captureHealthLoop?.cancel()
+        captureHealthMonitor = CaptureHealthMonitor(configuration: captureHealthConfiguration)
+        let generation = recordingGeneration
+        let sleep = captureHealthSleep
+        captureHealthLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await sleep(Self.captureHealthInterval) } catch { return }
+                guard let self, await self.checkCaptureHealth(generation: generation) else { return }
+            }
+        }
+    }
+
+    /// One capture-health check, and the restart or fail-stop it calls for. False once the
+    /// recording that had `generation` is over.
+    private func checkCaptureHealth(generation: Int) async -> Bool {
+        guard !Task.isCancelled, isCurrentRecording(generation) else { return false }
+        // Nothing is written while paused, so health is not judged then.
+        guard !captureGates.clock.isPaused else { return true }
+
+        // Taken and judged without a suspension, so a pause cannot begin in between.
+        let snapshot = currentCaptureHealthSnapshot()
+        let effect = captureHealthMonitor.update(now: now(), snapshot: snapshot, isRecording: true)
+        logCaptureHealthGraceEvent(snapshot: snapshot)
+        guard effect != .none else { return true }
+
+        let mic = snapshot.micFrames.map(String.init) ?? "unavailable"
+        let app = snapshot.appFrames.map(String.init) ?? "not captured"
+        let failures = snapshot.streamFailureCount
+        let restarts = captureHealthMonitor.restartsIssued
+        guard recordingAudioSyncFlags.isCaptureHealthRecoveryEnabled else {
+            let action = effect == .restart ? "restart capture" : "stop the recording"
+            logger.warning(
+                "Capture health would \(action, privacy: .public) (recovery disabled). micFrames=\(mic, privacy: .public) appFrames=\(app, privacy: .public) streamFailures=\(failures, privacy: .public) restartsIssued=\(restarts, privacy: .public)"
+            )
+            return true
+        }
+
+        switch effect {
+        case .none:
+            return true
+        case .restart:
+            logger.warning(
+                "Capture health restarting capture. micFrames=\(mic, privacy: .public) appFrames=\(app, privacy: .public) streamFailures=\(failures, privacy: .public) restartsIssued=\(restarts, privacy: .public)"
+            )
+            // Frames are already written, so only the restart that keeps the files is safe.
+            if !(await restartAudioCaptureInPlace()) {
+                // The monitor's budget still governs: a restart that would not start is not a
+                // recovery, and the next check counts it against the consecutive limit.
+                logger.error("Capture restart did not take. Captured audio is retained.")
+            }
+            return isCurrentRecording(generation)
+        case .fail:
+            logger.error(
+                "Capture health stopping the recording; restarts exhausted. micFrames=\(mic, privacy: .public) appFrames=\(app, privacy: .public) streamFailures=\(failures, privacy: .public) restartsIssued=\(restarts, privacy: .public)"
+            )
+            await failStop(generation: generation, snapshot: snapshot)
+            return false
+        }
+    }
+
+    /// Ends a recording whose capture could not be recovered: writes the failure log, then stops,
+    /// saving what was captured. The ending says it failed.
+    private func failStop(generation: Int, snapshot: CaptureHealthMonitor.Snapshot) async {
+        captureHealthLoop = nil
+        if let sessionID = currentSessionID, let workspace = recordingWorkspace {
+            let lastError = pendingError
+            pendingError = nil
+            let failure = SessionFailureLogWriter.Failure(
+                kind: .restartsExhausted,
+                sessionID: sessionID,
+                startedAt: recordingStartedAt ?? now(),
+                micFrames: snapshot.micFrames,
+                appFrames: snapshot.appFrames,
+                micWriteFailures: snapshot.micWriteFailures,
+                appWriteFailures: snapshot.appWriteFailures,
+                restartAttempted: captureHealthMonitor.restartsIssued > 0,
+                lastError: lastError?.diagnosticDetail ?? lastError?.localizedDescription
+            )
+            let write = writeSessionFailureLog
+            await Task.detached { write(failure, workspace) }.value
+        }
+        // A stop asked for while the log was written has already ended the recording.
+        guard isCurrentRecording(generation) else { return }
+        _ = await stop(reason: .failed(.restartsExhausted))
+    }
+
+    private func logCaptureHealthGraceEvent(snapshot: CaptureHealthMonitor.Snapshot) {
+        guard let event = captureHealthMonitor.lastGraceEvent else { return }
+        let mic = snapshot.micFrames.map(String.init) ?? "unavailable"
+        let transition = snapshot.lastMicTransition.map { String($0.number) } ?? "none"
+        switch event {
+        case .started:
+            logger.notice(
+                "Capture health grace period started: mic stalled after a mic transition. transition=\(transition, privacy: .public) seconds=\(CaptureHealthMonitor.gracePeriod, privacy: .public) micFrames=\(mic, privacy: .public)"
+            )
+        case .recovered:
+            logger.notice(
+                "Capture health grace period outcome: recovered, mic buffers arrived. transition=\(transition, privacy: .public) micFrames=\(mic, privacy: .public)"
+            )
+        case .expired:
+            logger.warning(
+                "Capture health grace period outcome: expired without mic buffers; handling as dead capture. transition=\(transition, privacy: .public) micFrames=\(mic, privacy: .public)"
+            )
+        }
+    }
+
     // MARK: - Pause and resume
 
     /// Pauses the active recording. Capture streams stay open and what they deliver is discarded.
@@ -1392,6 +1540,8 @@ actor RecordingService: RecordingServiceProtocol {
         acknowledgeStreamFailuresHandledByResume()
         guard captureGates.clock.resume(at: hostNow) else { return true }
         lastResumedAt = now()
+        // Nothing is written while paused, so the pause is not a stall. The restart budget stays.
+        captureHealthMonitor.restartStallClocks(at: now())
         publishIfPhaseChanged()
         screenCaptureSession?.recordingDidResume()
         // A source that delivered nothing past the pause start has not marked it yet. Callbacks
@@ -1426,7 +1576,7 @@ actor RecordingService: RecordingServiceProtocol {
     private func restartDeadMicrophone(generation: Int) async -> Bool {
         if let unified = unifiedCaptureSession {
             let streamStopped = !unified.isStreamLive
-            let stalled = isMicrophoneStalled()
+            let stalled = isMicrophoneSilentPastStall()
             let switchFailed = unifiedMicNeedsSwitch(unified)
             guard streamStopped || stalled || switchFailed else { return true }
             logger.notice(
@@ -1437,14 +1587,16 @@ actor RecordingService: RecordingServiceProtocol {
         return false
     }
 
-    private func isMicrophoneStalled() -> Bool {
+    /// True when the microphone has delivered nothing, paused buffers included, for longer than
+    /// the capture-health stall rule allows.
+    private func isMicrophoneSilentPastStall() -> Bool {
         guard let lastSign = [captureGates.mic.lastArrivalHostTime, micCaptureStartedAt].compactMap({ $0 }).max() else {
             return false
         }
         let now = hostNow().nanoseconds
         guard now > lastSign.nanoseconds else { return false }
         let silentSeconds = Double(now - lastSign.nanoseconds) / 1_000_000_000
-        return silentSeconds > CaptureHealthMonitor.Configuration.default.stallThreshold
+        return captureHealthMonitor.isStall(silentFor: silentSeconds)
     }
 
     private static func sendStartedPauseMarkers(
@@ -1784,6 +1936,7 @@ actor RecordingService: RecordingServiceProtocol {
         scopedAccessStopper(recordingWorkspaceRootURL)
         hasScopedRecordingAccess = false
         self.recordingWorkspaceRootURL = nil
+        self.recordingWorkspace = nil
     }
 
     private func handleScreenCaptureError() async {

@@ -254,7 +254,9 @@ struct CaptureRestartContinuityTests {
         )
         return RecordingService(
             workspaceService: MockWorkspaceService(),
-            modelContainer: container
+            modelContainer: container,
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded
         )
     }
 
