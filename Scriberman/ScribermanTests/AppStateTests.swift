@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Observation
 import SwiftData
 import Testing
 @testable import Scriberman
@@ -583,7 +584,9 @@ final class AppStateTests {
         #expect(selections == 1)
     }
 
-    @Test
+    // Waits on the state itself, not a deadline: at the start of a full run the main actor can be
+    // held for seconds by other suites.
+    @Test(.timeLimit(.minutes(1)))
     func workspaceSelectionIsBlockedUntilRetranscriptionFinishes() async {
         let appState = makeAppState(services: makeServiceContainer(permissionService: MockPermissionService()))
         let session = RecordingSession(createdAt: .now, duration: 1, micAudioURL: "/tmp/audio.wav", title: "Test", status: .recorded)
@@ -591,9 +594,8 @@ final class AppStateTests {
         modelContainer.mainContext.insert(session)
         appState.jobsViewModel.reprocess(session: session, context: modelContainer.mainContext)
         #expect(!appState.isWorkspaceChangeAllowed)
-        await assertEventuallyTrue("Expected busy state to clear after workspace failure") {
-            appState.isWorkspaceChangeAllowed
-        }
+        await waitUntilObserved { appState.isWorkspaceChangeAllowed }
+        #expect(appState.isWorkspaceChangeAllowed)
     }
 
     // MARK: - Deletion sweep
@@ -1136,6 +1138,19 @@ final class AppStateTests {
                 sessionJobs: SessionJobs()
             )
         )
+    }
+
+    /// Returns once `predicate` holds, re-checking it whenever an observed value it read changes.
+    private func waitUntilObserved(_ predicate: @escaping @MainActor () -> Bool) async {
+        while !predicate() {
+            await withCheckedContinuation { continuation in
+                withObservationTracking {
+                    _ = predicate()
+                } onChange: {
+                    continuation.resume()
+                }
+            }
+        }
     }
 
     private func assertEventuallyTrue(
