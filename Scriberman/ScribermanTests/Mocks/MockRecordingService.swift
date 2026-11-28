@@ -157,7 +157,10 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
         return session.id
     }
 
-    func stopRecording() async -> UUID? {
+    /// On the main actor, so concurrent callers are serialized as the real actor serializes them.
+    @MainActor
+    @discardableResult
+    func stop() async -> UUID? {
         calls.append("stop")
         isPausedValue = false
         liveAudioContinuation?.finish()
@@ -191,25 +194,30 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
     var resumeGate: AsyncGate?
     private(set) var isPausedValue = false
 
-    func pauseRecording() async -> Bool {
+    @MainActor
+    func pause() async {
         calls.append("pause")
         if pauseResult {
             isPausedValue = true
         }
-        return pauseResult
     }
 
-    func resumeRecording() async -> Bool {
+    @MainActor
+    func resume() async throws {
         calls.append("resume")
         if let resumeGate {
             await resumeGate.pass()
         }
         calls.append("resumed")
-        if resumeResult {
-            if isPausedValue { lastResumedAt = Date() }
-            isPausedValue = false
-        }
-        return resumeResult
+        guard resumeResult else { throw RecordingResumeError.captureNotRestarted }
+        if isPausedValue { lastResumedAt = Date() }
+        isPausedValue = false
+    }
+
+    private(set) var startCheckPassedOnAppAudioAloneNoted = false
+
+    func noteStartCheckPassedOnAppAudioAlone() async {
+        startCheckPassedOnAppAudioAloneNoted = true
     }
 
     func isPaused() async -> Bool {

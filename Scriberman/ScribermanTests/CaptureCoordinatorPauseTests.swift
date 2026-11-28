@@ -103,13 +103,6 @@ struct CaptureCoordinatorPauseTests {
         try? await Task.sleep(for: duration)
     }
 
-    /// Makes the pause wait for the first microphone audio: none written yet, and a start check
-    /// that does not run during the test.
-    private func holdFirstMicAudio(_ fixture: Fixture) {
-        fixture.viewModel.startVerificationDelay = .seconds(600)
-        fixture.recordingService.frameCountQueue = [(mic: 0, app: nil)]
-    }
-
     // MARK: - Recording
 
     @Test
@@ -140,7 +133,7 @@ struct CaptureCoordinatorPauseTests {
 
         #expect(await fixture.coordinator.resume().succeeded)
         #expect(fixture.coordinator.phase == .recording)
-        #expect(fixture.recordingService.resumeCallCount == 0)
+        #expect(!fixture.viewModel.isPaused)
     }
 
     @Test
@@ -152,7 +145,7 @@ struct CaptureCoordinatorPauseTests {
 
         #expect(await fixture.coordinator.pause().succeeded)
         #expect(fixture.coordinator.phase == .paused)
-        #expect(fixture.recordingService.pauseCallCount == 1)
+        #expect(fixture.viewModel.isPaused)
     }
 
     @Test
@@ -227,249 +220,28 @@ struct CaptureCoordinatorPauseTests {
     // MARK: - Pausing
 
     @Test
-    func pauseWaitsForTheFirstMicrophoneAudio() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        try await fixture.start()
-        holdFirstMicAudio(fixture)
-        let coordinator = fixture.coordinator
-
-        let pause = Task { await coordinator.pause().succeeded }
-        await settle()
-        #expect(coordinator.phase == .recording)
-        #expect(!fixture.viewModel.isPaused)
-        #expect(fixture.recordingService.pauseCallCount == 0)
-
-        fixture.recordingService.frameCountQueue = [(mic: 960, app: nil)]
-        #expect(await pause.value)
-        #expect(coordinator.phase == .paused)
-        #expect(fixture.recordingService.pauseCallCount == 1)
-    }
-
-    @Test
-    func twoPausesWhileWaitingShareOnePause() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        try await fixture.start()
-        holdFirstMicAudio(fixture)
-        let coordinator = fixture.coordinator
-
-        let first = Task { await coordinator.pause().succeeded }
-        let second = Task { await coordinator.pause().succeeded }
-        await settle()
-        fixture.recordingService.frameCountQueue = [(mic: 960, app: nil)]
-
-        #expect(await first.value)
-        #expect(await second.value)
-        #expect(fixture.recordingService.pauseCallCount == 1)
-    }
-
-    @Test
-    func resumeWhileWaitingCancelsThePauseAndRecordingContinues() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        try await fixture.start()
-        holdFirstMicAudio(fixture)
-        let coordinator = fixture.coordinator
-        let pause = Task { await coordinator.pause().failure }
-        await settle()
-
-        #expect(await coordinator.resume().succeeded)
-        #expect(await pause.value == .cancelled)
-        fixture.recordingService.frameCountQueue = [(mic: 960, app: nil)]
-        await settle()
-        #expect(coordinator.phase == .recording)
-        #expect(fixture.recordingService.calls.isEmpty)
-    }
-
-    @Test
-    func aPauseRightAfterAResumeCancelledTheWaitPausesAgain() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        try await fixture.start()
-        holdFirstMicAudio(fixture)
-        let coordinator = fixture.coordinator
-        let cancelled = Task { await coordinator.pause().failure }
-        await settle()
-
-        _ = await coordinator.resume()
-        fixture.recordingService.frameCountQueue = [(mic: 960, app: nil)]
-        let again = await coordinator.pause()
-
-        #expect(again.succeeded)
-        #expect(await cancelled.value == .cancelled)
-        #expect(coordinator.phase == .paused)
-    }
-
-    @Test
-    func stopWhileWaitingCancelsThePauseAndStops() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        let started = try await fixture.start()
-        holdFirstMicAudio(fixture)
-        let coordinator = fixture.coordinator
-        let pause = Task { await coordinator.pause().failure }
-        await settle()
-
-        let stopped = await coordinator.stop(context: fixture.context)
-
-        #expect(stopped?.id == started.session.id)
-        #expect(await pause.value == .cancelled)
-        #expect(fixture.recordingService.calls == ["stop"])
-        #expect(coordinator.phase == .idle)
-    }
-
-    @Test
-    func aPauseIsRefusedWhenTheRecordingEndsWhileWaiting() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        try await fixture.start()
-        holdFirstMicAudio(fixture)
-        let coordinator = fixture.coordinator
-        let pause = Task { await coordinator.pause().failure }
-        await settle()
-
-        fixture.recordingService.isRecordingOverride = false
-
-        #expect(await pause.value == .notRecording)
-        #expect(fixture.recordingService.pauseCallCount == 0)
-    }
-
-    @Test
-    func aStartThatPassedOnAppAudioAlonePausesWithoutMicrophoneAudio() async throws {
+    func aStartCheckThatPassedOnAppAudioAloneIsReportedToTheService() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
         fixture.viewModel.startVerificationDelay = .milliseconds(1)
         fixture.recordingService.frameCountQueue = [(mic: 0, app: 960)]
         try await fixture.start(app: true)
-        await settle()
 
-        #expect(await fixture.coordinator.pause().succeeded)
-        #expect(fixture.coordinator.phase == .paused)
+        await waitUntil { fixture.recordingService.startCheckPassedOnAppAudioAloneNoted }
+        #expect(fixture.recordingService.startCheckPassedOnAppAudioAloneNoted)
     }
 
     @Test
-    func appAudioAloneDoesNotEndTheWaitBeforeTheStartCheck() async throws {
+    func aStartCheckThatPassedOnMicrophoneAudioIsNotReportedAsAppAudioAlone() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .seconds(600)
-        fixture.recordingService.frameCountQueue = [(mic: 0, app: 960)]
-        try await fixture.start(app: true)
-        let coordinator = fixture.coordinator
-
-        let pause = Task { await coordinator.pause().succeeded }
-        await settle()
-        #expect(fixture.recordingService.pauseCallCount == 0)
-
+        fixture.viewModel.startVerificationDelay = .milliseconds(1)
         fixture.recordingService.frameCountQueue = [(mic: 960, app: 960)]
-        #expect(await pause.value)
-    }
+        try await fixture.start(app: true)
+        await waitUntil { fixture.recordingService.frameCountCallCount > 0 }
+        await settle()
 
-    @Test
-    func theRecorderFallbackPausesWithoutWaiting() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .seconds(600)
-        fixture.recordingService.frameCountQueue = [(mic: nil, app: nil)]
-        try await fixture.start()
-
-        #expect(await fixture.coordinator.pause().succeeded)
-        #expect(fixture.coordinator.phase == .paused)
-    }
-
-    // MARK: - Resuming
-
-    @Test
-    func twoResumesShareOneResume() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        try await fixture.start()
-        _ = await fixture.coordinator.pause()
-        let gate = AsyncGate()
-        fixture.recordingService.resumeGate = gate
-        let coordinator = fixture.coordinator
-
-        let first = Task { await coordinator.resume().succeeded }
-        await gate.waitUntilHolding()
-        #expect(coordinator.phase == .paused)
-        let second = Task { await coordinator.resume().succeeded }
-        await settle(.milliseconds(30))
-        await gate.open()
-
-        #expect(await first.value)
-        #expect(await second.value)
-        #expect(fixture.recordingService.resumeCallCount == 1)
-        #expect(coordinator.phase == .recording)
-    }
-
-    @Test
-    func aPauseDuringAResumeWaitsForItThenPauses() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        try await fixture.start()
-        _ = await fixture.coordinator.pause()
-        let gate = AsyncGate()
-        fixture.recordingService.resumeGate = gate
-        let coordinator = fixture.coordinator
-
-        let resume = Task { await coordinator.resume().succeeded }
-        await gate.waitUntilHolding()
-        let pause = Task { await coordinator.pause().succeeded }
-        await settle(.milliseconds(30))
-        #expect(fixture.recordingService.pauseCallCount == 1)
-        await gate.open()
-
-        #expect(await resume.value)
-        #expect(await pause.value)
-        #expect(fixture.recordingService.calls == ["pause", "resume", "resumed", "pause"])
-        #expect(coordinator.phase == .paused)
-    }
-
-    @Test
-    func aPauseDuringAResumeThatFailsSucceedsWithoutPausingAgain() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        try await fixture.start()
-        _ = await fixture.coordinator.pause()
-        let gate = AsyncGate()
-        fixture.recordingService.resumeGate = gate
-        fixture.recordingService.resumeResult = false
-        let coordinator = fixture.coordinator
-
-        let resume = Task { await coordinator.resume().failure }
-        await gate.waitUntilHolding()
-        let pause = Task { await coordinator.pause().succeeded }
-        await settle(.milliseconds(30))
-        await gate.open()
-
-        #expect(await resume.value == .resumeFailed)
-        #expect(await pause.value)
-        #expect(fixture.recordingService.pauseCallCount == 1)
-        #expect(coordinator.phase == .paused)
-    }
-
-    @Test
-    func aStopDuringAResumeWaitsForItThenStops() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        let started = try await fixture.start()
-        _ = await fixture.coordinator.pause()
-        let gate = AsyncGate()
-        fixture.recordingService.resumeGate = gate
-        let coordinator = fixture.coordinator
-        let context = fixture.context
-
-        let resume = Task { await coordinator.resume().succeeded }
-        await gate.waitUntilHolding()
-        let stop = Task { await coordinator.stop(context: context)?.id }
-        await settle(.milliseconds(30))
-        #expect(!fixture.recordingService.calls.contains("stop"))
-        await gate.open()
-
-        #expect(await resume.value)
-        #expect(await stop.value == started.session.id)
-        #expect(fixture.recordingService.calls == ["pause", "resume", "resumed", "stop"])
-        #expect(coordinator.phase == .idle)
+        #expect(!fixture.recordingService.startCheckPassedOnAppAudioAloneNoted)
     }
 
     @Test

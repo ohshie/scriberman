@@ -101,6 +101,8 @@ actor RecordingService: RecordingServiceProtocol {
 
     /// How often a snapshot is sent while the phase is not idle.
     static let snapshotInterval: Duration = .milliseconds(50)
+    /// How often a pause checks for the first microphone audio while it waits for it.
+    static let pauseWaitInterval: Duration = .milliseconds(20)
 
     private let workspaceService: WorkspaceServiceProtocol
     private let modelContainer: ModelContainer
@@ -120,7 +122,8 @@ actor RecordingService: RecordingServiceProtocol {
     private let hostNow: HostTimeProvider
     private let startCaptureSession: CaptureSessionStarter
     private let snapshotSleep: SnapshotSleep
-    private var snapshotSubscribers: [UUID: AsyncStream<RecordingEvent>.Continuation] = [:]
+    private let pauseWaitSleep: SnapshotSleep
+    private var snapshotSubscribers: [UUID: RecordingEventMailbox] = [:]
     /// The phase of the last snapshot sent on a phase change.
     private var publishedPhase: RecordingPhase = .idle
     private var snapshotTicker: Task<Void, Never>?
@@ -188,8 +191,15 @@ actor RecordingService: RecordingServiceProtocol {
     private var micCaptureStartedAt: HostNanoseconds?
     /// The in-place capture restart in flight. A second request waits for it.
     private var restartInPlaceTask: Task<Bool, Never>?
-    /// The resume in flight. Pause and resume requests made during it wait for it.
+    /// The resume in flight. Pause, resume and stop requests made during it wait for it.
     private var resumeTask: Task<Bool, Never>?
+    /// The pause in flight, including its wait for the first microphone audio. A pause made during
+    /// it joins it; a resume or stop cancels it.
+    private var pauseTask: Task<Void, Never>?
+    /// True once the microphone has written audio during this recording.
+    private var hasMicAudio = false
+    /// True once the start check passed on app audio while the microphone had written nothing.
+    private var startCheckPassedOnAppAudioAlone = false
     /// The last microphone transition queued: a capture target update, a unified capture restart
     /// restart. Each one waits for the one queued before it.
     private var micTransitionTail: Task<Void, Never>?
@@ -297,9 +307,11 @@ actor RecordingService: RecordingServiceProtocol {
                 try await session.start()
             }
         },
-        snapshotSleep: @escaping SnapshotSleep = { try await Task.sleep(for: $0) }
+        snapshotSleep: @escaping SnapshotSleep = { try await Task.sleep(for: $0) },
+        pauseWaitSleep: @escaping SnapshotSleep = { try await Task.sleep(for: $0) }
     ) {
         self.snapshotSleep = snapshotSleep
+        self.pauseWaitSleep = pauseWaitSleep
         self.workspaceService = workspaceService
         self.modelContainer = modelContainer
         self.hardware = hardware
@@ -488,19 +500,15 @@ actor RecordingService: RecordingServiceProtocol {
     /// Snapshots of the live recording: the current one at once, then one every
     /// `snapshotInterval` while the phase is not idle, and one at once on every phase change.
     func events() -> AsyncStream<RecordingEvent> {
-        // Only the newest snapshot is kept for a subscriber that falls behind, so it never works
-        // through stale ones.
-        let (stream, continuation) = AsyncStream.makeStream(
-            of: RecordingEvent.self, bufferingPolicy: .bufferingNewest(1)
-        )
+        // A subscriber that falls behind skips stale snapshots and still gets every ending.
+        let mailbox = RecordingEventMailbox()
         let id = UUID()
-        snapshotSubscribers[id] = continuation
-        continuation.onTermination = { [weak self] _ in
+        snapshotSubscribers[id] = mailbox
+        mailbox.send(.snapshot(currentSnapshot()))
+        updateSnapshotTicker()
+        return mailbox.makeStream { [weak self] in
             Task { await self?.removeSnapshotSubscriber(id) }
         }
-        continuation.yield(.snapshot(currentSnapshot()))
-        updateSnapshotTicker()
-        return stream
     }
 
     private func removeSnapshotSubscriber(_ id: UUID) {
@@ -543,9 +551,12 @@ actor RecordingService: RecordingServiceProtocol {
 
     private func publishSnapshot() {
         guard !snapshotSubscribers.isEmpty else { return }
-        let event = RecordingEvent.snapshot(currentSnapshot())
-        for continuation in snapshotSubscribers.values {
-            continuation.yield(event)
+        send(.snapshot(currentSnapshot()))
+    }
+
+    private func send(_ event: RecordingEvent) {
+        for mailbox in snapshotSubscribers.values {
+            mailbox.send(event)
         }
     }
 
@@ -850,6 +861,8 @@ actor RecordingService: RecordingServiceProtocol {
         }
         CaptureTrace.beginRecording("micOnly=\(appProcessID == nil)")
         lastResumedAt = nil
+        hasMicAudio = false
+        startCheckPassedOnAppAudioAlone = false
         lifecycleState = .starting
         startCancellationRequested = false
         startRequestInProgress = true
@@ -1035,10 +1048,17 @@ actor RecordingService: RecordingServiceProtocol {
 
     /// Stops the active recording. A call that arrives while a stop is in progress waits for that
     /// stop and returns its result, so teardown and finalization run once per recording.
-    func stopRecording() async -> UUID? {
+    ///
+    /// A stop cancels a pause waiting for the first microphone audio, and waits for a resume.
+    @discardableResult
+    func stop() async -> UUID? {
 #if DEBUG
         stopRecordingCallCount += 1
 #endif
+        await cancelPause()
+        if let resumeTask {
+            _ = await resumeTask.value
+        }
         if startRequestInProgress {
             startCancellationRequested = true
             captureGates.clock.close(at: hostNow)
@@ -1071,12 +1091,19 @@ actor RecordingService: RecordingServiceProtocol {
         }
     }
 
+    /// Saves the recording, schedules its finalization and sends the ending, then goes idle.
     private func finalizeActiveRecording() async -> UUID? {
         defer {
             audioLevelValue = 0
             lifecycleState = .idle
             releaseRecordingScopeIfNeeded()
         }
+        let sessionID = await saveAndScheduleFinalization()
+        send(.ending(RecordingEnding(sessionID: sessionID, reason: .requested)))
+        return sessionID
+    }
+
+    private func saveAndScheduleFinalization() async -> UUID? {
 
         // Read before teardown: these counters live on the capture sessions, which are released
         // immediately below. Zero app frames for the whole recording means app audio never
@@ -1261,41 +1288,93 @@ actor RecordingService: RecordingServiceProtocol {
     // MARK: - Pause and resume
 
     /// Pauses the active recording. Capture streams stay open and what they deliver is discarded.
-    /// True when the recording is paused, including when it already was.
+    /// Does nothing unless a recording runs or is paused.
     ///
-    /// A pause asked for during a resume waits for it. It still pauses when the resume failed, since
-    /// the recording then stayed paused.
-    func pauseRecording() async -> Bool {
+    /// Waits for the first microphone audio first, so a pause cannot make a start look dead. A
+    /// pause during that wait joins it; a resume or stop cancels it. A pause during a resume waits
+    /// for it, then pauses; when the resume failed the recording is already paused.
+    func pause() async {
         if let resumeTask {
             _ = await resumeTask.value
         }
-        guard isRecordingValue else { return false }
+        guard isRecordingValue, !captureGates.clock.isPaused else { return }
+        if let pauseTask {
+            await pauseTask.value
+            return
+        }
+        let task = Task { await self.performPause() }
+        pauseTask = task
+        await task.value
+        if pauseTask == task {
+            pauseTask = nil
+        }
+    }
+
+    /// Cancels a pause still waiting for the first microphone audio and waits for it to end. A
+    /// pause asked for afterwards starts a new one rather than joining the cancelled one.
+    private func cancelPause() async {
+        guard let pauseTask else { return }
+        pauseTask.cancel()
+        await pauseTask.value
+        if self.pauseTask == pauseTask {
+            self.pauseTask = nil
+        }
+    }
+
+    private func performPause() async {
+        let generation = recordingGeneration
+        guard await waitForFirstMicAudio(generation: generation) else { return }
+        guard !Task.isCancelled, isCurrentRecording(generation) else { return }
         if captureGates.clock.pause(at: hostNow) {
             micDeviceCapturedAtPause = capturedMicDevice
             screenCaptureSession?.recordingDidPause()
             publishIfPhaseChanged()
         }
-        return true
     }
 
-    /// Ends the pause. True when the recording is running, including when it was not paused.
+    /// True once the microphone has written audio, or the start check passed on app audio alone.
+    /// False when the recording ended or the wait was cancelled.
+    private func waitForFirstMicAudio(generation: Int) async -> Bool {
+        while !Task.isCancelled, isCurrentRecording(generation) {
+            if (unifiedCaptureSession?.micFramesWritten ?? 0) > 0 {
+                hasMicAudio = true
+            }
+            if hasMicAudio || startCheckPassedOnAppAudioAlone { return true }
+            do {
+                try await pauseWaitSleep(Self.pauseWaitInterval)
+            } catch {
+                return false
+            }
+        }
+        return false
+    }
+
+    /// The start check passed on app audio while the microphone had written nothing, so a pause
+    /// need not wait for microphone audio.
+    func noteStartCheckPassedOnAppAudioAlone() {
+        startCheckPassedOnAppAudioAlone = true
+    }
+
+    /// Ends the pause. Does nothing unless the recording is paused. Cancels a pause still waiting
+    /// for the first microphone audio; the recording continues.
     ///
     /// Sources that died during the pause are restarted first, whatever the capture-health recovery
-    /// flag is. If capture can't be restarted, resume fails and the recording stays paused.
+    /// flag is. If capture can't be restarted it throws and the recording stays paused.
     /// A request made during a resume waits for it and gets its result.
-    func resumeRecording() async -> Bool {
+    func resume() async throws {
+        await cancelPause()
         if let resumeTask {
-            return await resumeTask.value
+            guard await resumeTask.value else { throw RecordingResumeError.captureNotRestarted }
+            return
         }
-        guard isRecordingValue else { return false }
-        guard captureGates.clock.isPaused else { return true }
+        guard isRecordingValue, captureGates.clock.isPaused else { return }
         let task = Task { await self.performResume() }
         resumeTask = task
         let resumed = await task.value
         if resumeTask == task {
             resumeTask = nil
         }
-        return resumed
+        guard resumed else { throw RecordingResumeError.captureNotRestarted }
     }
 
     private func performResume() async -> Bool {

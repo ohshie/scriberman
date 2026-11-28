@@ -23,7 +23,7 @@ final class RecordingServiceTests {
         )
         let audio = AsyncStream<LiveAudioChunk>.makeStream()
         await service.setRecordingStateForTesting(isRecording: isRecording, liveAudioContinuation: audio.continuation)
-        #expect(await service.stopRecording() == nil)
+        #expect(await service.stop() == nil)
         var iterator = audio.stream.makeAsyncIterator()
         #expect(await iterator.next() == nil)
     }
@@ -109,11 +109,11 @@ final class RecordingServiceTests {
         let start = Task { try? await service.startRecording(in: workspace) }
         await gate.waitUntilStopStarts()
         // Stop must cancel even before there is a stream to stop.
-        _ = await service.stopRecording()
+        _ = await service.stop()
         await gate.release()
         #expect(await start.value == nil)
         #expect(await service.isRecording() == false)
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test(arguments: [false, true])
@@ -171,14 +171,14 @@ final class RecordingServiceTests {
             })
         let start = Task { try? await service.startRecording(in: workspace, appProcessID: unified ? 1234 : nil) }
         #expect(await captureCallEventually { stream.blockedCallCount > 0 })
-        #expect(await service.stopRecording() == nil)
+        #expect(await service.stop() == nil)
         #expect(await start.value == nil)
         #expect(await service.isRecording() == false)
         let next = try await service.startRecording(in: workspace)
         stream.release()
         #expect(await captureCallEventually { stream.blockedCallCount == 0 && stream.stopCount > 0 })
         #expect(await service.isRecording())
-        #expect(await service.stopRecording() == next)
+        #expect(await service.stop() == next)
     }
 
     @Test
@@ -204,13 +204,13 @@ final class RecordingServiceTests {
             captureSessionStarter: { try await CaptureStartProbe().start($0) })
         let start = Task { try? await service.startRecording(in: workspace, captureDisplayID: 1) }
         await gate.waitUntilStopStarts()
-        _ = await service.stopRecording()
+        _ = await service.stop()
         await gate.release()
         #expect(await start.value == nil)
         #expect(await service.isRecording() == false)
         #expect(try ModelContext(container).fetch(FetchDescriptor<RecordingSession>()).isEmpty)
         #expect(video.stopCallCount > 0)
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test(arguments: [false, true])
@@ -240,7 +240,7 @@ final class RecordingServiceTests {
             })
         let id = try await service.startRecording(in: workspace, appProcessID: unified ? 1234 : nil)
         let completed = CallCompletion()
-        let stop = Task { let result = await service.stopRecording(); completed.finish(); return result }
+        let stop = Task { let result = await service.stop(); completed.finish(); return result }
         try await Task.sleep(for: .seconds(2))
         #expect(completed.completed)
         stream.release()
@@ -414,7 +414,7 @@ final class RecordingServiceTests {
             captureSessionStarter: { try await CaptureStartProbe().start($0) }
         )
 
-        let result = await service.stopRecording()
+        let result = await service.stop()
         #expect(result == nil)
     }
 
@@ -482,7 +482,7 @@ final class RecordingServiceTests {
         )
 
         #expect(factoryProbe.callCount == 0)
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test
@@ -525,7 +525,7 @@ final class RecordingServiceTests {
             title: "Session"
         )
 
-        let sessionID = await service.stopRecording()
+        let sessionID = await service.stop()
         #expect(sessionID != nil)
 
         await mixdownCoordinator.waitForCall()
@@ -583,7 +583,7 @@ final class RecordingServiceTests {
         )
 
         let firstID = try await service.startRecording(in: workspace, title: "First")
-        _ = await service.stopRecording()
+        _ = await service.stop()
         let context = ModelContext(container)
         let firstSession = try #require(try RecordingSession.fetch(id: firstID, in: context))
         let firstFolder = URL(fileURLWithPath: firstSession.micAudioURL).deletingLastPathComponent()
@@ -594,7 +594,7 @@ final class RecordingServiceTests {
         let firstContents = try folderSnapshot(at: firstFolder)
 
         let secondID = try await service.startRecording(in: workspace, title: "Second")
-        _ = await service.stopRecording()
+        _ = await service.stop()
         let secondSession = try #require(try RecordingSession.fetch(id: secondID, in: ModelContext(container)))
         let secondFolder = URL(fileURLWithPath: secondSession.micAudioURL).deletingLastPathComponent()
 
@@ -650,9 +650,9 @@ final class RecordingServiceTests {
             title: "Session"
         )
 
-        let firstStop = Task { await service.stopRecording() }
+        let firstStop = Task { await service.stop() }
         await stopBlocker.waitUntilStopStarts()
-        let secondStop = Task { await service.stopRecording() }
+        let secondStop = Task { await service.stop() }
         while await service.stopRecordingCallCountForTesting() < 2 {
             await Task.yield()
         }
@@ -715,7 +715,7 @@ final class RecordingServiceTests {
         let firstID = try await firstStart.value
         #expect(await service.isRecording())
 
-        let stoppedID = await service.stopRecording()
+        let stoppedID = await service.stop()
         #expect(stoppedID == firstID)
     }
 
@@ -766,7 +766,7 @@ final class RecordingServiceTests {
 
         let sessionID = try await service.startRecording(in: workspace, title: "Succeeds")
         #expect(await service.isRecording())
-        #expect(await service.stopRecording() == sessionID)
+        #expect(await service.stop() == sessionID)
     }
 
     @Test
@@ -816,7 +816,7 @@ final class RecordingServiceTests {
 
         #expect(await service.isRecording())
 
-        _ = await service.stopRecording()
+        _ = await service.stop()
         await mixdownCoordinator.waitForCall()
         #expect(await screenVideoMuxer.callCount() == 0)
         #expect(!FileManager.default.fileExists(atPath: tmpURL.path))
@@ -864,7 +864,7 @@ final class RecordingServiceTests {
             title: "Session"
         )
 
-        let stopTask = Task { await service.stopRecording() }
+        let stopTask = Task { await service.stop() }
         await stopBlocker.waitUntilStopStarts()
 
         screenSession.emitError(NSError(domain: "RecordingServiceTests", code: 8))
@@ -920,7 +920,7 @@ final class RecordingServiceTests {
             title: "Session"
         )
 
-        let stoppedID = await service.stopRecording()
+        let stoppedID = await service.stop()
         #expect(stoppedID != nil)
         await mixdownCoordinator.waitForCall()
         #expect(await screenVideoMuxer.callCount() == 0)
@@ -1035,7 +1035,7 @@ final class RecordingServiceTests {
             currentSessionID: seededSession.id
         )
 
-        let sessionID = await service.stopRecording()
+        let sessionID = await service.stop()
         #expect(sessionID != nil)
         let ctx = ModelContext(container)
         let fetched = try fetchRecordingSession(id: try #require(sessionID), from: ctx)
@@ -1100,7 +1100,7 @@ final class RecordingServiceTests {
             currentSessionID: activeSession.id
         )
 
-        let sessionID = await service.stopRecording()
+        let sessionID = await service.stop()
         #expect(sessionID == activeSession.id)
 
         await mixdownCoordinator.waitForCall()
@@ -1161,7 +1161,7 @@ final class RecordingServiceTests {
             currentSessionID: seededSession.id
         )
 
-        let sessionID = await service.stopRecording()
+        let sessionID = await service.stop()
         #expect(sessionID != nil)
         let ctx = ModelContext(container)
         let fetched = try fetchRecordingSession(id: try #require(sessionID), from: ctx)
@@ -1222,7 +1222,7 @@ final class RecordingServiceTests {
         #expect(session.tags.count == 1)
         #expect(session.tags.first?.isDefault == true)
 
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test
@@ -1241,7 +1241,7 @@ final class RecordingServiceTests {
             in: workspace, micDeviceID: nil, captureDisplayID: nil,
             capturedAppName: nil, appProcessID: nil, title: "Never tagged"
         )
-        _ = await service.stopRecording()
+        _ = await service.stop()
 
         let context = ModelContext(container)
         let session = try fetchRecordingSession(id: sessionID, from: context)
@@ -1273,7 +1273,7 @@ final class RecordingServiceTests {
             _ = try tagService.assign(work, to: session, in: context)
         }
 
-        _ = await service.stopRecording()
+        _ = await service.stop()
 
         let afterStop = ModelContext(container)
         let stopped = try fetchRecordingSession(id: sessionID, from: afterStop)
@@ -1320,13 +1320,15 @@ final class RecordingServiceTests {
         let clock = try #require(screenSession.startedPauseClock)
         #expect(clock.isPaused == false)
 
-        #expect(await service.pauseRecording())
+        await service.pause()
+
+        #expect(await service.isPaused())
         #expect(clock.isPaused)
         #expect(screenSession.pauseCount == 1)
-        #expect(await service.resumeRecording())
+        try await service.resume()
         #expect(clock.isPaused == false)
         #expect(screenSession.resumeCount == 1)
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test
@@ -1335,13 +1337,13 @@ final class RecordingServiceTests {
         defer { removeWorkspace(at: workspace.rootURL) }
         let screenSession = MockScreenCaptureSession()
         let service = try await makeScreenPauseService(workspace: workspace, screenSession: screenSession)
-        screenSession.onStart = { _ = await service.pauseRecording() }
+        screenSession.onStart = { await service.pause() }
 
         _ = try await service.startRecording(in: workspace, captureDisplayID: 42, title: "Session")
 
         #expect(await service.isPaused())
         #expect(screenSession.pauseCount == 1)
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     private func makeServiceForStop(
@@ -1383,7 +1385,7 @@ final class RecordingServiceTests {
             title: "Interrupted"
         )
         await service.setCaptureRestartCountForTesting(2)
-        _ = await service.stopRecording()
+        _ = await service.stop()
 
         let context = ModelContext(container)
         let session = try fetchRecordingSession(id: sessionID, from: context)
@@ -1407,7 +1409,7 @@ final class RecordingServiceTests {
             capturedAppName: nil, appProcessID: nil, title: "Failed writes"
         )
         await service.setWriteFailureOverrideForTesting(3)
-        _ = await service.stopRecording()
+        _ = await service.stop()
 
         let context = ModelContext(container)
         let session = try fetchRecordingSession(id: sessionID, from: context)
@@ -1432,7 +1434,7 @@ final class RecordingServiceTests {
             in: workspace, micDeviceID: nil, captureDisplayID: nil,
             capturedAppName: nil, appProcessID: nil, title: "Clean writes"
         )
-        _ = await service.stopRecording()
+        _ = await service.stop()
 
         let context = ModelContext(container)
         let session = try fetchRecordingSession(id: sessionID, from: context)
@@ -1465,7 +1467,7 @@ final class RecordingServiceTests {
         // by write failures — the snapshot carries no such field.
         #expect(snapshot.streamFailureCount == 0)
 
-        _ = await service.stopRecording()
+        _ = await service.stop()
     }
 
     @Test
@@ -1487,7 +1489,7 @@ final class RecordingServiceTests {
             appProcessID: nil,
             title: "Clean"
         )
-        _ = await service.stopRecording()
+        _ = await service.stop()
 
         let context = ModelContext(container)
         let session = try fetchRecordingSession(id: sessionID, from: context)
@@ -1512,13 +1514,13 @@ final class RecordingServiceTests {
             capturedAppName: nil, appProcessID: nil, title: "First"
         )
         await service.setCaptureRestartCountForTesting(3)
-        _ = await service.stopRecording()
+        _ = await service.stop()
 
         let secondID = try await service.startRecording(
             in: workspace, micDeviceID: nil, captureDisplayID: nil,
             capturedAppName: nil, appProcessID: nil, title: "Second"
         )
-        _ = await service.stopRecording()
+        _ = await service.stop()
 
         let context = ModelContext(container)
         let second = try fetchRecordingSession(id: secondID, from: context)
@@ -1677,7 +1679,7 @@ final class RecordingServiceTests {
             audioSyncFlags: flags()
         )
         let restarted = await fixture.service.restartAudioCapture()
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
 
         let expected: CaptureStartProbe.Kind = .unified
         #expect(restarted)
@@ -1695,7 +1697,7 @@ final class RecordingServiceTests {
             title: "Session",
             audioSyncFlags: flags(timeline: timeline)
         )
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
         await fixture.mixdownCoordinator.waitForCall()
         await fixture.screenVideoMuxer.waitForCall()
 
@@ -1719,7 +1721,7 @@ final class RecordingServiceTests {
         // Read while still recording: a crash from here on must find the snapshot.
         let session = try #require(try RecordingSession.fetch(id: sessionID, in: ModelContext(fixture.container)))
         #expect(session.audioSyncFlags == started)
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     private func makeWorkspace() -> Workspace {
@@ -1822,7 +1824,7 @@ final class RecordingServiceTests {
         stream.release()
         await next.value
         #expect(await captureCallEventually { stream.blockedCallCount == 0 })
-        _ = await fixture.service.stopRecording()
+        _ = await fixture.service.stop()
     }
 
     @Test

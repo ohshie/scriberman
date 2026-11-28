@@ -20,7 +20,6 @@ final class NewSessionViewModel {
     private let screenCaptureService: ScreenCaptureServiceProtocol
     private let permissionService: PermissionServiceProtocol
     private var liveRecordingSession: LiveRecordingSession?
-    private var stopTask: Task<UUID?, Never>?
     private let liveTranscriptionService: any LiveTranscribing
     private var recordingMonitorTask: Task<Void, Never>?
     /// When the current recording started, or nil while idle.
@@ -76,12 +75,6 @@ final class NewSessionViewModel {
     }
     private var monitoredHasCapturedMicrophone = false
     nonisolated static let resumeFailedMessage = "Recording could not be resumed."
-    /// How often a pause checks for the first microphone audio while it waits for it.
-    var pauseWaitPollInterval: Duration = .milliseconds(20)
-    /// True once the microphone has written audio during this recording.
-    private var hasMicAudio = false
-    /// True once the start check passed on app audio while the microphone had written nothing.
-    private var startCheckPassedOnAppAudioAlone = false
     // Separate wave inputs (design D4): the mic wave must not bounce when
     // only app audio is loud, so the wave gets each source's level individually.
     /// The levels sit outside observation: the wave reads them on each frame it draws,
@@ -322,48 +315,31 @@ final class NewSessionViewModel {
     private func clearPauseState() {
         isPaused = false
         resumeFailureMessage = nil
-        hasMicAudio = false
-        startCheckPassedOnAppAudioAlone = false
     }
 
-    /// Waits until the microphone has written audio, so a pause cannot make a start look dead.
-    /// The wait also ends when the start check has passed on app audio alone, or under the
-    /// recorder fallback, which has no frame count. False when the recording ended or the waiting
-    /// task was cancelled.
-    func waitForFirstMicAudio() async -> Bool {
-        while !Task.isCancelled {
-            guard !isIdle, await recordingService.isRecording(), !Task.isCancelled else { return false }
-            if hasMicAudio || startCheckPassedOnAppAudioAlone { return true }
-            let counts = await recordingService.captureFrameCounts()
-            guard !Task.isCancelled else { return false }
-            guard let micFrames = counts.mic else { return true }
-            if micFrames > 0 {
-                hasMicAudio = true
-                return true
-            }
-            try? await Task.sleep(for: pauseWaitPollInterval)
-        }
-        return false
-    }
-
-    /// Pauses capture. True when the recording is paused.
+    /// Pauses capture once the microphone has written audio. True when the recording is paused.
     func pauseCapture() async -> Bool {
-        guard await recordingService.pauseRecording(), !isIdle else { return false }
-        isPaused = true
-        return true
+        await recordingService.pause()
+        let paused = await recordingService.isPaused()
+        guard !isIdle else { return false }
+        isPaused = paused
+        return paused
     }
 
     /// Resumes capture. True when the recording runs. A failed resume leaves it paused and sets
     /// `resumeFailureMessage`.
     func resumeCapture() async -> Bool {
-        guard await recordingService.resumeRecording() else {
+        let wasPaused = isPaused
+        do {
+            try await recordingService.resume()
+        } catch {
             if !isIdle {
                 resumeFailureMessage = Self.resumeFailedMessage
             }
             return false
         }
-        guard isPaused else { return true }
-        isPaused = false
+        isPaused = await recordingService.isPaused()
+        guard wasPaused, !isPaused else { return true }
         resumeFailureMessage = nil
         // Nothing is written while paused, so the pause is not a stall. The restart budget stays.
         captureHealthMonitor.restartStallClocks(at: captureHealthClock())
@@ -469,7 +445,7 @@ final class NewSessionViewModel {
     /// cannot be changed by another caller's selections.
     @discardableResult
     func startRecording(_ choice: CaptureChoice, context: ModelContext) async -> CaptureStart? {
-        guard liveRecordingSession == nil, stopTask == nil else { return nil }
+        guard liveRecordingSession == nil else { return nil }
         recordingMonitorTask?.cancel()
         recordingMonitorTask = nil
         if didFailToStartRecording {
@@ -703,27 +679,26 @@ final class NewSessionViewModel {
         return appAudioService.runningApps.first(where: { $0.bundleID == chosen.bundleID }) ?? chosen
     }
 
+    /// Stops the recording and saves its live transcript. Concurrent calls share the service's
+    /// stop and the live session's drain. The first call back from the drain saves the
+    /// transcript without suspending, so a later one finds it saved and returns the session.
     func stopRecording(context: ModelContext) async -> RecordingSession? {
-        if let stopTask {
-            guard let id = await stopTask.value else { return nil }
-            return try? RecordingSession.fetch(id: id, in: context)
-        }
-        let task = Task { await self.performStopRecording(context: context)?.id }
-        stopTask = task
-        let id = await task.value
-        stopTask = nil
-        guard let id else { return nil }
-        return try? RecordingSession.fetch(id: id, in: context)
-    }
-
-    private func performStopRecording(context: ModelContext) async -> RecordingSession? {
         recordingMonitorTask?.cancel()
         recordingMonitorTask = nil
         startVerificationTask?.cancel()
         startVerificationTask = nil
 
-        let sessionID = await recordingService.stopRecording() ?? activeRecordingSessionID
-        let liveResult = await drainLiveRecordingSession()
+        let liveSession = liveRecordingSession
+        let activeSessionID = activeRecordingSessionID
+        let sessionID = await recordingService.stop() ?? activeSessionID
+        let liveResult = await liveSession?.drainTranscription(using: liveTranscriptionService)
+            ?? LiveSessionResult(segments: [])
+        if let liveSession {
+            guard liveRecordingSession === liveSession else {
+                return sessionID.flatMap { try? RecordingSession.fetch(id: $0, in: context) }
+            }
+            liveRecordingSession = nil
+        }
         activeRecordingSessionID = nil
         clearPauseState()
         // Tear the idle prompt down however the session ends (panel, UI button, menu bar,
@@ -903,7 +878,7 @@ final class NewSessionViewModel {
 
             var counts = await recordingService.captureFrameCounts()
             if RecordingStartVerifier.verdict(micFrames: counts.mic, appFrames: counts.app) != .dead {
-                notePassedStartCheck(micFrames: counts.mic)
+                await notePassedStartCheck(micFrames: counts.mic)
                 return
             }
 
@@ -915,7 +890,7 @@ final class NewSessionViewModel {
                 guard !Task.isCancelled else { return }
                 counts = await recordingService.captureFrameCounts()
                 if RecordingStartVerifier.verdict(micFrames: counts.mic, appFrames: counts.app) != .dead {
-                    notePassedStartCheck(micFrames: counts.mic)
+                    await notePassedStartCheck(micFrames: counts.mic)
                     return
                 }
             }
@@ -930,12 +905,11 @@ final class NewSessionViewModel {
         }
     }
 
-    /// Records what a passed start check saw, for a pause waiting for microphone audio.
-    private func notePassedStartCheck(micFrames: Int64?) {
-        if let micFrames, micFrames > 0 {
-            hasMicAudio = true
-        } else if micFrames == 0 {
-            startCheckPassedOnAppAudioAlone = true
+    /// Tells the service when a passed start check saw app audio alone, so a pause does not wait
+    /// for microphone audio.
+    private func notePassedStartCheck(micFrames: Int64?) async {
+        if micFrames == 0 {
+            await recordingService.noteStartCheckPassedOnAppAudioAlone()
         }
     }
 
@@ -964,7 +938,7 @@ final class NewSessionViewModel {
             workspace
         )
 
-        _ = await recordingService.stopRecording()
+        _ = await recordingService.stop()
         _ = await drainLiveRecordingSession()
         recordingMonitorTask?.cancel()
         recordingMonitorTask = nil
