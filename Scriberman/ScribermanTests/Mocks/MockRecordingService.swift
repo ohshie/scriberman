@@ -157,6 +157,8 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
         return session.id
     }
 
+    /// On the main actor, so concurrent callers are serialized as the real actor serializes them.
+    @MainActor
     @discardableResult
     func stop() async -> UUID? {
         calls.append("stop")
@@ -192,6 +194,7 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
     var resumeGate: AsyncGate?
     private(set) var isPausedValue = false
 
+    @MainActor
     func pause() async {
         calls.append("pause")
         if pauseResult {
@@ -199,6 +202,7 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
         }
     }
 
+    @MainActor
     func resume() async throws {
         calls.append("resume")
         if let resumeGate {
