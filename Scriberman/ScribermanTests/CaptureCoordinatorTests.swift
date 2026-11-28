@@ -63,6 +63,9 @@ struct CaptureCoordinatorTests {
             liveTranscriptionService: transcriber,
             audioSyncConfig: AudioSyncConfig(store: userDefaults)
         )
+        // The real writer reads the process's unified log on the main actor (about 3 s per call in a
+        // full test run), which stalls every main-actor test running alongside.
+        viewModel.writeSessionFailureLog = { _, _ in }
         let menuBarSettings = MenuBarSettings(userDefaults: userDefaults)
         viewModel.menuBarSettings = menuBarSettings
         let readiness = ReadinessState()
