@@ -491,26 +491,17 @@ struct CaptureCoordinatorPauseTests {
     // MARK: - Elapsed time
 
     @Test
-    func elapsedTimeExcludesPauses() async throws {
+    func elapsedTimeIsTheSnapshotElapsedWhilePaused() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        var now = Date(timeIntervalSinceReferenceDate: 1_000)
-        fixture.viewModel.clock = { now }
         try await fixture.start()
-
-        now = now.addingTimeInterval(10)
+        fixture.recordingService.elapsedOverride = 10
         await waitUntil { fixture.viewModel.elapsedTime == 10 }
-        #expect(fixture.viewModel.elapsedTime == 10)
 
         _ = await fixture.coordinator.pause()
-        now = now.addingTimeInterval(30)
-        await settle()
-        #expect(fixture.viewModel.elapsedTime == 10)
-
-        _ = await fixture.coordinator.resume()
-        now = now.addingTimeInterval(5)
-        await waitUntil { fixture.viewModel.elapsedTime == 15 }
-        #expect(fixture.viewModel.elapsedTime == 15)
+        fixture.recordingService.elapsedOverride = 12
+        await waitUntil { fixture.viewModel.elapsedTime == 12 }
+        #expect(fixture.viewModel.elapsedTime == 12)
     }
 
     // MARK: - Meters
@@ -676,10 +667,12 @@ struct CaptureCoordinatorPauseTests {
     func theIdlePromptAppearsDuringAPauseAndAResumeClosesIt(allIdle: Bool) async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        let rules = idleSettings(threshold: 0.4, allIdle: allIdle)
+        // Long enough that a slow snapshot after the resume still sees the resume as recent.
+        let rules = idleSettings(threshold: 30, allIdle: allIdle)
         fixture.viewModel.idlePromptPreferencesProvider = { rules }
-        // Both sources were last active at the start; nothing heard while paused counts.
-        let startedAt = Date()
+        // Both sources were last active at the start, an hour ago; nothing heard while paused counts.
+        let startedAt = Date().addingTimeInterval(-3_600)
+        fixture.recordingService.startedAtOverride = startedAt
         fixture.recordingService.activityTimestampsOverride = (startedAt, startedAt)
         try await fixture.start(app: true)
         _ = await fixture.coordinator.pause()
@@ -692,6 +685,20 @@ struct CaptureCoordinatorPauseTests {
         #expect(!fixture.viewModel.isIdlePromptVisible)
         await settle(.milliseconds(200))
         #expect(!fixture.viewModel.isIdlePromptVisible)
+    }
+
+    /// With no activity on either source, idleness counts from the snapshot's start time.
+    @Test
+    func theIdlePromptMeasuresIdlenessFromTheSnapshotStartTime() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let rules = idleSettings(threshold: 600)
+        fixture.viewModel.idlePromptPreferencesProvider = { rules }
+        fixture.recordingService.startedAtOverride = Date().addingTimeInterval(-3_600)
+        try await fixture.start(app: true)
+
+        await waitUntil { fixture.viewModel.isIdlePromptVisible }
+        #expect(fixture.viewModel.isIdlePromptVisible)
     }
 
     @Test

@@ -488,8 +488,10 @@ actor RecordingService: RecordingServiceProtocol {
     /// Snapshots of the live recording: the current one at once, then one every
     /// `snapshotInterval` while the phase is not idle, and one at once on every phase change.
     func events() -> AsyncStream<RecordingEvent> {
+        // Only the newest snapshot is kept for a subscriber that falls behind, so it never works
+        // through stale ones.
         let (stream, continuation) = AsyncStream.makeStream(
-            of: RecordingEvent.self, bufferingPolicy: .bufferingNewest(256)
+            of: RecordingEvent.self, bufferingPolicy: .bufferingNewest(1)
         )
         let id = UUID()
         snapshotSubscribers[id] = continuation
@@ -497,11 +499,13 @@ actor RecordingService: RecordingServiceProtocol {
             Task { await self?.removeSnapshotSubscriber(id) }
         }
         continuation.yield(.snapshot(currentSnapshot()))
+        updateSnapshotTicker()
         return stream
     }
 
     private func removeSnapshotSubscriber(_ id: UUID) {
         snapshotSubscribers[id] = nil
+        updateSnapshotTicker()
     }
 
     private var phase: RecordingPhase {
@@ -545,14 +549,18 @@ actor RecordingService: RecordingServiceProtocol {
         }
     }
 
-    /// Sends a snapshot when the phase changed since the last one, and runs the ticker only while
-    /// the phase is not idle.
+    /// Sends a snapshot when the phase changed since the last one.
     private func publishIfPhaseChanged() {
         let phase = self.phase
         guard phase != publishedPhase else { return }
         publishedPhase = phase
         publishSnapshot()
-        if phase == .idle {
+        updateSnapshotTicker()
+    }
+
+    /// Runs the ticker only while the phase is not idle and someone is subscribed.
+    private func updateSnapshotTicker() {
+        if publishedPhase == .idle || snapshotSubscribers.isEmpty {
             snapshotTicker?.cancel()
             snapshotTicker = nil
         } else if snapshotTicker == nil {
@@ -568,7 +576,7 @@ actor RecordingService: RecordingServiceProtocol {
 
     /// One tick of the ticker. False once the recording is idle.
     private func publishTick() -> Bool {
-        guard !Task.isCancelled, publishedPhase != .idle else { return false }
+        guard !Task.isCancelled, publishedPhase != .idle, !snapshotSubscribers.isEmpty else { return false }
         publishSnapshot()
         return true
     }

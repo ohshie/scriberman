@@ -60,6 +60,9 @@ protocol RecordingServiceProtocol: Sendable {
     func isPaused() async -> Bool
     /// The microphone the recording is capturing. Nil when no recording runs.
     func capturedMicrophone() async -> CapturedMicrophone?
+    /// Snapshots of the live recording: the current one at once, then one every 50 ms while the
+    /// phase is not idle, and one at once on every phase change.
+    func events() async -> AsyncStream<RecordingEvent>
 }
 
 /// Where a live recording is in its life. A paused recording is `.paused`, not `.recording`.

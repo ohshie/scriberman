@@ -136,6 +136,9 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
         }
         self.liveAudioContinuation = liveAudioContinuation
         lastStartCapturedDisplay = captureDisplayID != nil
+        elapsedOverride = 0
+        startedAt = Date()
+        lastResumedAt = nil
         guard let persistsSessionsIn else {
             return startReturns
         }
@@ -203,6 +206,7 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
         }
         calls.append("resumed")
         if resumeResult {
+            if isPausedValue { lastResumedAt = Date() }
             isPausedValue = false
         }
         return resumeResult
@@ -216,6 +220,49 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
 
     func capturedMicrophone() async -> CapturedMicrophone? {
         capturedMicrophoneOverride
+    }
+
+    // MARK: - Snapshots
+
+    /// Elapsed time of the current recording. Each successful start resets it to zero.
+    var elapsedOverride: TimeInterval = 0
+    /// When set, the start time snapshots carry. Otherwise the time of the last successful start.
+    var startedAtOverride: Date?
+    private var startedAt: Date?
+    private var lastResumedAt: Date?
+    /// How often a subscription receives a snapshot.
+    var snapshotInterval: Duration = .milliseconds(50)
+
+    /// A snapshot built from the overrides. The phase follows `isRecordingOverride` and pause.
+    var snapshot: RecordingSnapshot {
+        guard isRecordingOverride else { return .idle }
+        let levels = isPausedValue ? RecordingLevels.silent : RecordingLevels(
+            mic: max(audioLevelsOverride.mic, audioLevelOverride), app: audioLevelsOverride.app
+        )
+        return RecordingSnapshot(
+            phase: isPausedValue ? .paused : .recording,
+            elapsed: elapsedOverride,
+            capturedMicrophone: capturedMicrophoneOverride,
+            levels: levels,
+            activityTimestamps: RecordingActivity(mic: activityTimestampsOverride.mic, app: activityTimestampsOverride.app),
+            startedAt: startedAtOverride ?? startedAt,
+            lastResumedAt: lastResumedAt
+        )
+    }
+
+    func events() async -> AsyncStream<RecordingEvent> {
+        let (stream, continuation) = AsyncStream.makeStream(of: RecordingEvent.self, bufferingPolicy: .bufferingNewest(1))
+        // On the main actor, where tests set the overrides.
+        let task = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let snapshot = self?.snapshot, let interval = self?.snapshotInterval else { break }
+                continuation.yield(.snapshot(snapshot))
+                try? await Task.sleep(for: interval)
+            }
+            continuation.finish()
+        }
+        continuation.onTermination = { _ in task.cancel() }
+        return stream
     }
 }
 
