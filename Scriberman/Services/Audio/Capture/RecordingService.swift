@@ -154,6 +154,12 @@ actor RecordingService: RecordingServiceProtocol {
     private var isCheckingStart = false
     /// The start check's wait in progress. A stop cancels it.
     private var startCheckWait: Task<Void, any Error>?
+    /// True once a stop asked to end the start check. The start then stops as a requested stop.
+    private var startCheckStopRequested = false
+    /// True while a failed start check writes its log and saves the session.
+    private var isFailingStart = false
+    /// Stops waiting for the start to save the recording a stop during the start check asked for.
+    private var startCheckStopWaiters: [CheckedContinuation<UUID?, Never>] = []
     private var snapshotSubscribers: [UUID: RecordingEventMailbox] = [:]
     /// The phase of the last snapshot sent on a phase change.
     private var publishedPhase: RecordingPhase = .idle
@@ -919,6 +925,7 @@ actor RecordingService: RecordingServiceProtocol {
     /// The capture-health loop starts once the check passed, so the two never act on capture at
     /// the same time.
     func start(_ request: RecordingRequest) async throws -> RecordingStart {
+        startCheckStopRequested = false
         let audioSyncFlags = audioSyncConfig.snapshot()
         // As chosen; without the app; on the system default.
         var attempts: [(microphone: AudioInputDevice?, app: RecordingRequest.App?)] = [(request.microphone, request.app)]
@@ -1026,7 +1033,7 @@ actor RecordingService: RecordingServiceProtocol {
             }
             await failStart(sessionID: sessionID, counts: counts, restartAttempted: didRestart)
         } catch {
-            await cancelStart(sessionID: sessionID)
+            await stopDuringStartCheck()
             throw CancellationError()
         }
         throw RecordingStartCheckFailure(sessionID: sessionID)
@@ -1048,7 +1055,7 @@ actor RecordingService: RecordingServiceProtocol {
     }
 
     private func throwIfStartCancelled() throws {
-        guard !startCancellationRequested, !Task.isCancelled else { throw CancellationError() }
+        guard !startCancellationRequested, !startCheckStopRequested, !Task.isCancelled else { throw CancellationError() }
     }
 
     /// A check that passed on app audio while the microphone had written nothing lets a pause go
@@ -1066,6 +1073,8 @@ actor RecordingService: RecordingServiceProtocol {
         counts: (mic: Int64?, app: Int64?, micWriteFailures: Int, appWriteFailures: Int),
         restartAttempted: Bool
     ) async {
+        isFailingStart = true
+        defer { isFailingStart = false }
         let lastError = pendingError?.localizedDescription
         pendingError = nil
         if let workspace = recordingWorkspace {
@@ -1102,20 +1111,47 @@ actor RecordingService: RecordingServiceProtocol {
         publishIfPhaseChanged()
     }
 
-    /// Ends a start a stop cancelled after capture started: capture is torn down and the session,
-    /// which no caller received, is deleted. The audio files stay, as for any cancelled start.
-    private func cancelStart(sessionID: UUID) async {
-        await cleanupRecordingState()
-        let context = ModelContext(modelContainer)
-        if let session = try? RecordingSession.fetch(id: sessionID, in: context) {
-            context.delete(session)
-            try? context.save()
-        }
-        releaseRecordingScopeIfNeeded()
-        audioLevelValue = 0
+    /// Ends a start check that a stop, or the caller's cancellation, interrupted: the recording
+    /// stops as a requested stop, or as a cancelled start when no audio was written yet. Stops
+    /// waiting on it get the saved session, or nil.
+    private func stopDuringStartCheck() async {
+        captureHealthLoop?.cancel()
+        captureHealthLoop = nil
+        recordingStopRequestedAt = now()
+        captureGates.clock.close(at: hostNow)
+        let teardown = Task { await self.finalizeStopDuringStartCheck() }
         startRequestInProgress = false
         isCheckingStart = false
-        lifecycleState = .idle
+        lifecycleState = .stopping(teardown)
+        let sessionID = await teardown.value
+        startCheckStopRequested = false
+        let waiters = startCheckStopWaiters
+        startCheckStopWaiters = []
+        for waiter in waiters { waiter.resume(returning: sessionID) }
+    }
+
+    /// Saves the recording a stop during the start check ended and sends a `requested` ending. When
+    /// nothing could be saved, because no audio was written yet, the start counts as cancelled:
+    /// its session row is deleted and no ending is sent.
+    private func finalizeStopDuringStartCheck() async -> UUID? {
+        defer {
+            audioLevelValue = 0
+            lifecycleState = .idle
+            releaseRecordingScopeIfNeeded()
+        }
+        let rowID = currentSessionID
+        guard let sessionID = await saveAndScheduleFinalization() else {
+            if let rowID {
+                let context = ModelContext(modelContainer)
+                if let session = try? RecordingSession.fetch(id: rowID, in: context) {
+                    context.delete(session)
+                    try? context.save()
+                }
+            }
+            return nil
+        }
+        send(.ending(RecordingEnding(sessionID: sessionID, reason: .requested)))
+        return sessionID
     }
 
     /// One start attempt: capture started and the session saved, with the phase `starting`. The
@@ -1338,6 +1374,13 @@ actor RecordingService: RecordingServiceProtocol {
         await cancelPause()
         if let resumeTask {
             _ = await resumeTask.value
+        }
+        // Capture runs and the session row exists: the start check is ended and the recording
+        // saved as a requested stop, by the start, which this stop waits for.
+        if isCheckingStart, currentSessionID != nil, !isFailingStart {
+            startCheckStopRequested = true
+            startCheckWait?.cancel()
+            return await withCheckedContinuation { startCheckStopWaiters.append($0) }
         }
         if startRequestInProgress {
             startCancellationRequested = true

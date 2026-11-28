@@ -31,6 +31,73 @@ final class RecordingServiceTests {
         #expect(await iterator.next() == nil)
     }
 
+    /// A stop through the coordinator while the start is checked saves the recording and returns
+    /// it, with no failure shown.
+    @Test
+    @MainActor
+    func aCoordinatorStopDuringTheStartCheckReturnsTheSavedSession() async throws {
+        let workspace = makeWorkspace()
+        defer { removeWorkspace(at: workspace.rootURL) }
+        try FileManager.default.createDirectory(at: workspace.rootURL, withIntermediateDirectories: true)
+        let container = try ModelContainer(for: RecordingSession.self, ImportedSession.self, RecordingTranscriptSegment.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let workspaceService = MockWorkspaceService()
+        workspaceService.requireWritableResult = .success(workspace)
+        let checksWaiting = Counter()
+        let failureLogs = Counter()
+        let service = RecordingService(workspaceService: workspaceService, modelContainer: container,
+            hardware: MockRecoveryAudioDeviceHardware(), mixdownCoordinator: MockRecordingMixdownCoordinator(),
+            screenVideoMuxer: MockScreenVideoMuxer(), permissionChecker: {},
+            scopedAccessStarter: { _ in true }, scopedAccessStopper: { _ in },
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: { _, _ in _ = failureLogs.increment() },
+            startCheck: RecordingService.StartCheck(
+                delay: .seconds(1),
+                sleep: { _ in _ = checksWaiting.increment(); try await Task.sleep(for: .seconds(3_600)) },
+                verdict: RecordingService.StartCheck.standard.verdict
+            ))
+        let suite = "StopDuringCheck-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let viewModel = NewSessionViewModel(workspaceService: workspaceService, recordingService: service,
+            audioDeviceService: MockAudioDeviceService(), appAudioService: MockAppAudioService(),
+            screenCaptureService: MockScreenCaptureService(), permissionService: MockPermissionService(),
+            userDefaults: defaults)
+        let context = ModelContext(container)
+        var presentations: [Bool] = []
+        viewModel.onRecordingStartFailurePresentationChanged = { presentations.append($0) }
+        let coordinator = CaptureCoordinator(viewModel: viewModel, workspaceService: workspaceService,
+            permissionService: MockPermissionService(), menuBarSettings: MenuBarSettings(userDefaults: defaults),
+            modelsReady: { true })
+        let start = Task {
+            if case .success = await coordinator.start(CaptureChoice(title: "Checked"), origin: .window, context: context) {
+                return true
+            }
+            return false
+        }
+        // Waits for the event itself; the limit only keeps a broken run from hanging.
+        let deadline = ContinuousClock.now + .seconds(60)
+        while checksWaiting.value == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(checksWaiting.value > 0)
+
+        let stopped = await coordinator.stop(context: context)
+
+        let session = try #require(stopped)
+        #expect(session.title == "Checked")
+        #expect(await start.value == false)
+        #expect(try context.fetch(FetchDescriptor<RecordingSession>()).map(\.id) == [session.id])
+        #expect(viewModel.errorMessage == nil)
+        #expect(!viewModel.didFailToStartRecording)
+        #expect(presentations.isEmpty)
+        #expect(failureLogs.value == 0)
+        #expect(viewModel.state == .idle)
+        #expect(coordinator.phase == .idle)
+        #expect(await service.isRecording() == false)
+    }
+
     @Test
     @MainActor
     func stopDuringStartShowsNothingAndNextStartWorks() async throws {

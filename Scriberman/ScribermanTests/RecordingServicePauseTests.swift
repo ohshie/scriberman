@@ -2956,38 +2956,56 @@ extension RecordingServicePauseTests {
     }
 
     @Test(arguments: [false, true])
-    func aStopWhileTheStartIsCheckedCancelsItSilentlyAndTheNextStartWorks(duringRestart: Bool) async throws {
+    func aStopWhileTheStartIsCheckedSavesTheRecordingAsARequestedStop(duringRestart: Bool) async throws {
         let fixture = try await makeFixture(startCheck: .heldByTicker)
         defer { fixture.remove() }
         let recorder = SnapshotRecorder(await fixture.service.events())
         let starting = Task { try await fixture.start() }
         await fixture.waitForStartCheck()
         if duringRestart {
+            // Nothing written: the check restarts capture, and the stop arrives during the restart.
             fixture.suspender.arm(.captureStart)
             fixture.checkTicker.tick()
             try #require(await fixture.suspender.waitUntilHolding())
+        } else {
+            try fixture.sendMic(Self.before)
+            await fixture.waitForMicFrames(960)
         }
 
-        #expect(await fixture.service.stop() == nil)
+        let service = fixture.service
+        let stopping = Task { await service.stop() }
         if duringRestart { fixture.suspender.release() }
+        let stopped = await stopping.value
         do {
             _ = try await starting.value
-            Issue.record("Expected the start to be cancelled")
+            Issue.record("Expected the start to end without a RecordingStart")
         } catch {
             #expect(error is CancellationError)
         }
 
-        #expect(try ModelContext(fixture.container).fetch(FetchDescriptor<RecordingSession>()).isEmpty)
+        let sessions = try ModelContext(fixture.container).fetch(FetchDescriptor<RecordingSession>())
+        if duringRestart {
+            // No audio was written, so the start counts as cancelled.
+            #expect(stopped == nil)
+            #expect(sessions.isEmpty)
+            #expect(recorder.endings.isEmpty)
+        } else {
+            let id = try #require(stopped)
+            #expect(sessions.map(\.id) == [id])
+            let session = try fixture.session(id)
+            #expect(session.status == .recorded)
+            #expect(try samples(session.micAudioURL) == run(Self.before, 1))
+            #expect(await eventually { recorder.endings == [RecordingEnding(sessionID: id, reason: .requested)] })
+        }
         #expect(fixture.failureLogs.written.isEmpty)
         #expect(await fixture.service.isRecording() == false)
         #expect(await eventually { fixture.captures.liveSessionCount == 0 })
         #expect(await eventually { recorder.phases.last == .idle })
-        #expect(recorder.phases.filter { $0 != .idle } == [.starting])
-        #expect(recorder.endings.isEmpty)
+        #expect(!recorder.phases.contains(.recording))
 
         let next = Task { try await fixture.start() }
         await fixture.waitForStartCheck()
-        try fixture.sendMic(Self.before)
+        try fixture.sendMic(Self.after)
         await fixture.waitForMicFrames(960)
         fixture.checkTicker.tick()
         let id = try await next.value
