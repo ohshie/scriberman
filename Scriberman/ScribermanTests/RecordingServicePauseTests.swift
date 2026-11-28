@@ -99,6 +99,71 @@ struct RecordingServicePauseTests {
 
     private struct StubFailure: Error {}
 
+    /// Stands in for the service's snapshot sleep: each sleep waits until the test ticks.
+    private final class Ticker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiting: CheckedContinuation<Void, any Error>?
+        private var cancelled = false
+        private var _requested: [Duration] = []
+        /// Every interval the service asked to sleep for, oldest first.
+        var requested: [Duration] { lock.withLock { _requested } }
+        var isSleeping: Bool { lock.withLock { waiting != nil } }
+
+        func sleep(_ duration: Duration) async throws {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let alreadyCancelled = lock.withLock {
+                        _requested.append(duration)
+                        if cancelled { cancelled = false; return true }
+                        waiting = continuation
+                        return false
+                    }
+                    if alreadyCancelled { continuation.resume(throwing: CancellationError()) }
+                }
+            } onCancel: {
+                let continuation = lock.withLock {
+                    let continuation = waiting
+                    waiting = nil
+                    if continuation == nil { cancelled = true }
+                    return continuation
+                }
+                continuation?.resume(throwing: CancellationError())
+            }
+        }
+
+        /// Ends the current sleep. False when nothing is sleeping.
+        @discardableResult
+        func tick() -> Bool {
+            let continuation = lock.withLock {
+                let continuation = waiting
+                waiting = nil
+                return continuation
+            }
+            continuation?.resume()
+            return continuation != nil
+        }
+    }
+
+    /// Collects every snapshot one subscription to the service's events receives.
+    private final class SnapshotRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _snapshots: [RecordingSnapshot] = []
+        private var task: Task<Void, Never>?
+        var snapshots: [RecordingSnapshot] { lock.withLock { _snapshots } }
+        var phases: [RecordingPhase] { snapshots.map(\.phase) }
+
+        init(_ events: AsyncStream<RecordingEvent>) {
+            task = Task { [weak self] in
+                for await event in events {
+                    guard case .snapshot(let snapshot) = event else { continue }
+                    self?.lock.withLock { self?._snapshots.append(snapshot) }
+                }
+            }
+        }
+
+        deinit { task?.cancel() }
+    }
+
     /// The sessions the service started, newest last.
     private final class Captures: @unchecked Sendable {
         private let lock = NSLock()
@@ -189,6 +254,7 @@ struct RecordingServicePauseTests {
         let captures: Captures
         let hardware: FakeHardware
         let suspender: Suspender
+        let ticker: Ticker
         let audio = AsyncStream<LiveAudioChunk>.makeStream()
         let liveClock = LiveCaptureClock()
 
@@ -281,6 +347,7 @@ struct RecordingServicePauseTests {
         let suspender = Suspender()
         let captures = Captures(suspender: suspender)
         let hardware = FakeHardware()
+        let ticker = Ticker()
         let settings = await MainActor.run { AppAudioSettings() }
         let service = RecordingService(
             workspaceService: workspaceService,
@@ -295,11 +362,12 @@ struct RecordingServicePauseTests {
             scopedAccessStopper: { _ in },
             now: { time.date },
             hostNow: { time.host },
-            captureSessionStarter: { try await captures.start($0) }
+            captureSessionStarter: { try await captures.start($0) },
+            snapshotSleep: { try await ticker.sleep($0) }
         )
         return Fixture(
             service: service, container: container, workspace: workspace, time: time, captures: captures,
-            hardware: hardware, suspender: suspender
+            hardware: hardware, suspender: suspender, ticker: ticker
         )
     }
 
@@ -1782,5 +1850,154 @@ struct RecordingServicePauseTests {
         }
         func stop() async {}
         func setLevelHandler(_: @escaping @Sendable (Float) -> Void) async {}
+    }
+}
+
+// MARK: - Snapshots
+
+extension RecordingServicePauseTests {
+    @Test
+    func snapshotsAreSentOnEachTickWhileRecordingAndAtOnceOnEveryPhaseChange() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        #expect(await eventually { recorder.phases == [.idle] })
+
+        _ = try await fixture.start()
+        #expect(await eventually { recorder.phases == [.idle, .starting, .recording] })
+        #expect(await eventually { fixture.ticker.isSleeping })
+
+        fixture.ticker.tick()
+        #expect(await eventually { recorder.phases == [.idle, .starting, .recording, .recording] })
+        #expect(await eventually { fixture.ticker.isSleeping })
+        fixture.ticker.tick()
+        #expect(await eventually { recorder.phases.count == 5 })
+
+        #expect(await fixture.service.pauseRecording())
+        #expect(await eventually { recorder.phases.last == .paused })
+        #expect(await fixture.service.resumeRecording())
+        #expect(await eventually { recorder.phases.last == .recording })
+        _ = await fixture.service.stopRecording()
+        #expect(await eventually { recorder.phases.suffix(2) == [.stopping, .idle] })
+        #expect(recorder.phases == [.idle, .starting, .recording, .recording, .recording, .paused, .recording, .stopping, .idle])
+
+        fixture.ticker.tick()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(recorder.phases.count == 9)
+        #expect(!fixture.ticker.isSleeping)
+        #expect(Set(fixture.ticker.requested) == [.milliseconds(50)])
+    }
+
+    @Test
+    func snapshotElapsedMatchesTheSavedDurationAcrossSeveralPauses() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        _ = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        fixture.time.advance(ms: 9_980)
+        _ = await fixture.service.pauseRecording()
+        fixture.time.advance(ms: 60_000)
+        #expect(await eventually { fixture.ticker.isSleeping })
+        fixture.ticker.tick()
+        #expect(await eventually { recorder.phases.suffix(2) == [.paused, .paused] })
+        #expect(recorder.snapshots.suffix(2).map(\.elapsed) == [10, 10])
+        _ = await fixture.service.resumeRecording()
+        fixture.time.advance(ms: 5_000)
+        _ = await fixture.service.pauseRecording()
+        fixture.time.advance(ms: 30_000)
+        _ = await fixture.service.resumeRecording()
+        fixture.time.advance(ms: 2_000)
+        #expect(await eventually { fixture.ticker.isSleeping })
+        fixture.ticker.tick()
+        #expect(await eventually { recorder.snapshots.last?.elapsed == 17 })
+        let id = try #require(await fixture.service.stopRecording())
+
+        let saved = try fixture.session(id).duration
+        #expect(abs(saved - 17) < 0.001)
+        let stopping = try #require(recorder.snapshots.last { $0.phase == .stopping })
+        #expect(abs(stopping.elapsed - saved) < 0.001)
+    }
+
+    @Test
+    func snapshotElapsedMatchesTheSavedDurationWhenStoppedWhilePaused() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        _ = try await fixture.start(appProcessID: 1)
+        try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
+        fixture.time.advance(ms: 3_980)
+        _ = await fixture.service.pauseRecording()
+        fixture.time.advance(ms: 20_000)
+        _ = await fixture.service.resumeRecording()
+        fixture.time.advance(ms: 6_000)
+        _ = await fixture.service.pauseRecording()
+        fixture.time.advance(ms: 60_000)
+        let time = fixture.time
+        fixture.captures.setOnStop { time.advance(ms: 3_000) }
+        let id = try #require(await fixture.service.stopRecording())
+
+        let saved = try fixture.session(id).duration
+        #expect(abs(saved - 10) < 0.001)
+        let stopping = try #require(recorder.snapshots.last { $0.phase == .stopping })
+        #expect(abs(stopping.elapsed - saved) < 0.001)
+        #expect(recorder.snapshots.last { $0.phase == .paused }?.elapsed == 10)
+    }
+
+    @Test
+    func snapshotsCarryTheStartAndLastResumeTimesAndSilenceWhilePaused() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        fixture.time.advance(ms: 1_000)
+        let startedAt = fixture.time.date
+        _ = try await fixture.start()
+        let recording = try #require(await eventually { recorder.phases.last == .recording } ? recorder.snapshots.last : nil)
+        #expect(recording.startedAt == startedAt)
+        #expect(recording.lastResumedAt == nil)
+        #expect(recording.activityTimestamps == RecordingActivity(mic: nil, app: nil))
+
+        try fixture.sendMic(0.5)
+        fixture.ticker.tick()
+        #expect(await eventually { (recorder.snapshots.last?.levels.mic ?? 0) > 0 })
+
+        _ = await fixture.service.pauseRecording()
+        let paused = try #require(await eventually { recorder.phases.last == .paused } ? recorder.snapshots.last : nil)
+        #expect(paused.levels == .silent)
+        fixture.time.advance(ms: 4_000)
+        let resumedAt = fixture.time.date
+        _ = await fixture.service.resumeRecording()
+        let resumed = try #require(await eventually { recorder.phases.last == .recording } ? recorder.snapshots.last : nil)
+        #expect(resumed.startedAt == startedAt)
+        #expect(resumed.lastResumedAt == resumedAt)
+        _ = await fixture.service.stopRecording()
+        #expect(await eventually { recorder.snapshots.last == .idle })
+    }
+
+    @Test
+    func snapshotsShowTheMicrophoneSwitchingWhileASwitchRuns() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        _ = try await fixture.start(micDeviceID: 2, preferredMic: "device-b")
+        try fixture.sendMic(Self.before)
+        let deviceB = CapturedMicrophone.capturing(
+            CapturedMicDevice(uid: "device-b", name: "Name of device-b", isSystemDefault: false)
+        )
+        #expect(await eventually {
+            fixture.ticker.tick()
+            return recorder.snapshots.last?.capturedMicrophone == deviceB
+        })
+
+        let removal = request(.removal, fixture, hold: true)
+        #expect(await fixture.suspender.waitUntilHolding())
+        #expect(await eventually {
+            fixture.ticker.tick()
+            return recorder.snapshots.last?.capturedMicrophone == .switching
+        })
+        fixture.suspender.release()
+        await removal.value
+        _ = await fixture.service.stopRecording()
+        #expect(await eventually { recorder.snapshots.last?.capturedMicrophone == nil })
     }
 }

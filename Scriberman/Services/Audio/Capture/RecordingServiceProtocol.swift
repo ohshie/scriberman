@@ -61,3 +61,51 @@ protocol RecordingServiceProtocol: Sendable {
     /// The microphone the recording is capturing. Nil when no recording runs.
     func capturedMicrophone() async -> CapturedMicrophone?
 }
+
+/// Where a live recording is in its life. A paused recording is `.paused`, not `.recording`.
+enum RecordingPhase: Equatable, Sendable {
+    case idle
+    case starting
+    case recording
+    case paused
+    case stopping
+}
+
+/// Each source's audio level, from 0 to 1. Both are zero while paused.
+struct RecordingLevels: Equatable, Sendable {
+    var mic: Float
+    var app: Float
+
+    static let silent = RecordingLevels(mic: 0, app: 0)
+}
+
+/// When each source last produced sustained audio. `app` is nil when app audio is not captured.
+struct RecordingActivity: Equatable, Sendable {
+    var mic: Date?
+    var app: Date?
+}
+
+/// The state of a live recording as callers see it.
+struct RecordingSnapshot: Equatable, Sendable {
+    var phase: RecordingPhase
+    /// Recorded time from the pause clock: the same value the saved duration is computed from.
+    var elapsed: TimeInterval
+    /// Nil unless the phase is `.recording` or `.paused`.
+    var capturedMicrophone: CapturedMicrophone?
+    var levels: RecordingLevels
+    var activityTimestamps: RecordingActivity
+    /// When capture started. Nil while idle or starting.
+    var startedAt: Date?
+    /// When the recording was last resumed. Nil until its first resume.
+    var lastResumedAt: Date?
+
+    static let idle = RecordingSnapshot(
+        phase: .idle, elapsed: 0, capturedMicrophone: nil, levels: .silent,
+        activityTimestamps: RecordingActivity(mic: nil, app: nil), startedAt: nil, lastResumedAt: nil
+    )
+}
+
+/// What the Recording service publishes about a live recording.
+enum RecordingEvent: Equatable, Sendable {
+    case snapshot(RecordingSnapshot)
+}
