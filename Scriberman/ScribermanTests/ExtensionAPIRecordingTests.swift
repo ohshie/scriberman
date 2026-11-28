@@ -15,7 +15,7 @@ struct ExtensionAPIRecordingTests {
     final class Fixture {
         let api = ExtensionAPIFixture()
         let workspaceService = GatedWorkspaceService()
-        let recordingService = MockRecordingService()
+        let recordingService = FakeRecordingService()
         let audioDeviceService = MockAudioDeviceService()
         let appAudioService = MockAppAudioService()
         let screenCaptureService = MockScreenCaptureService()
@@ -54,7 +54,6 @@ struct ExtensionAPIRecordingTests {
             // The sessions routes read the store the recordings are saved in.
             api.sessionContainer = container
             recordingService.persistsSessionsIn = container
-            recordingService.isRecordingOverride = true
 
             viewModel = NewSessionViewModel(
                 workspaceService: workspaceService,
@@ -71,7 +70,8 @@ struct ExtensionAPIRecordingTests {
             let readiness = Readiness()
             self.readiness = readiness
             coordinator = CaptureCoordinator(
-                viewModel: viewModel,
+                recordingService: recordingService,
+                participant: viewModel,
                 workspaceService: workspaceService,
                 permissionService: permissionService,
                 menuBarSettings: menuBarSettings,
@@ -212,7 +212,7 @@ struct ExtensionAPIRecordingTests {
         let work = try fixture.tag("Work")
         let mic = AudioInputDevice(id: 4, uid: "mic-usb", name: "USB Mic")
         fixture.audioDeviceService.availableDevices = [mic]
-        fixture.recordingService.capturedMicrophoneOverride = .capturing(
+        fixture.recordingService.capturedMicrophoneAtStart = .capturing(
             CapturedMicDevice(uid: "mic-usb", name: "USB Mic", isSystemDefault: false)
         )
         let start = await fixture.send(
@@ -249,7 +249,7 @@ struct ExtensionAPIRecordingTests {
         let fixture = try Fixture()
         try await fixture.pair()
         fixture.audioDeviceService.availableDevices = [AudioInputDevice(id: 4, uid: "mic-usb", name: "USB Mic")]
-        fixture.recordingService.capturedMicrophoneOverride = .capturing(
+        fixture.recordingService.capturedMicrophoneAtStart = .capturing(
             CapturedMicDevice(uid: "built-in", name: "MacBook Pro Microphone", isSystemDefault: true)
         )
         let start = try decode(
@@ -268,13 +268,13 @@ struct ExtensionAPIRecordingTests {
         let fixture = try Fixture()
         try await fixture.pair()
         fixture.audioDeviceService.availableDevices = [AudioInputDevice(id: 4, uid: "mic-usb", name: "USB Mic")]
-        fixture.recordingService.capturedMicrophoneOverride = .capturing(
+        fixture.recordingService.capturedMicrophoneAtStart = .capturing(
             CapturedMicDevice(uid: "mic-usb", name: "USB Mic", isSystemDefault: false)
         )
         _ = await fixture.send("POST", "/v1/recordings", json: #"{"title": "Call", "microphoneUid": "mic-usb"}"#)
         _ = await statusOnceMicrophoneIs("mic-usb", fixture)
 
-        fixture.recordingService.capturedMicrophoneOverride = captured
+        fixture.recordingService.update { $0.capturedMicrophone = captured }
         let body = try decode(StatusBody.self, await statusOnceMicrophoneIs(nil, fixture))
 
         #expect(body.state == "recording")

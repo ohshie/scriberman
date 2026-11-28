@@ -64,10 +64,10 @@ struct ActiveRecordingDetailView: View {
                     }
                     .editableTitleHover(isHovering: $isTitleHovering)
 
-                RecordingMeterView(viewModel: viewModel)
+                RecordingMeterView(coordinator: coordinator, showAppWave: viewModel.recordAppAudio)
                     .frame(height: 110)
 
-                RecordingTimerView(session: session, viewModel: viewModel)
+                RecordingTimerView(session: session, coordinator: coordinator)
 
                 if !viewModel.liveSegments.isEmpty {
                     // In the flow, not in a scroll view of their own. Two scrolling regions in one
@@ -89,8 +89,8 @@ struct ActiveRecordingDetailView: View {
                     MetadataCell(
                         title: "Microphone",
                         value: Self.microphoneValue(
-                            viewModel.capturedMicrophone,
-                            hasCaptured: viewModel.hasCapturedMicrophone
+                            coordinator.capturedMicrophone,
+                            hasCaptured: coordinator.hasCapturedMicrophone
                         ),
                         systemImage: "mic.fill"
                     )
@@ -134,7 +134,7 @@ struct ActiveRecordingDetailView: View {
         // scroll edge effect under Stop, and that area lit up under the pointer.
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 10) {
-                if let resumeFailureMessage = viewModel.resumeFailureMessage {
+                if let resumeFailureMessage = coordinator.resumeFailureMessage {
                     Text(resumeFailureMessage)
                         .font(.callout)
                         .foregroundStyle(.red)
@@ -160,10 +160,11 @@ struct ActiveRecordingDetailView: View {
     }
 
     private var pauseResumeButton: some View {
-        let button = Self.pauseButton(isPaused: viewModel.isPaused)
+        let isPaused = coordinator.phase == .paused
+        let button = Self.pauseButton(isPaused: isPaused)
         return HeroCircleButton(
             innerShape: button.innerShape,
-            tint: viewModel.isPaused ? .red : .primary,
+            tint: isPaused ? .red : .primary,
             caption: button.caption,
             isEnabled: coordinator.phase.canPauseOrResume
         ) {
@@ -222,10 +223,11 @@ struct ActiveRecordingDetailView: View {
 /// The wave meter. It hands the level box to the wave, which reads the levels when it draws, so
 /// the monitor's writes on every pass invalidate no view.
 private struct RecordingMeterView: View {
-    let viewModel: NewSessionViewModel
+    let coordinator: CaptureCoordinator
+    let showAppWave: Bool
 
     var body: some View {
-        FlowingWaveView(levelBox: viewModel.meterLevels, showAppWave: viewModel.recordAppAudio)
+        FlowingWaveView(levelBox: coordinator.meterLevels, showAppWave: showAppWave)
     }
 }
 
@@ -233,7 +235,7 @@ private struct RecordingMeterView: View {
 /// view's body.
 struct RecordingTimerView: View {
     let session: RecordingSession
-    let viewModel: NewSessionViewModel
+    let coordinator: CaptureCoordinator
 
     var body: some View {
         Text(TimeFormatter.displayFormat(seconds: Float(currentDuration)))
@@ -242,13 +244,13 @@ struct RecordingTimerView: View {
     }
 
     private var currentDuration: TimeInterval {
-        Self.displayedDuration(viewModel: viewModel, session: session)
+        Self.displayedDuration(coordinator: coordinator, session: session)
     }
 
     /// The elapsed time while a recording runs, otherwise the session's saved duration.
-    static func displayedDuration(viewModel: NewSessionViewModel, session: RecordingSession) -> TimeInterval {
-        if case .recording = viewModel.state {
-            return viewModel.elapsedTime
+    static func displayedDuration(coordinator: CaptureCoordinator, session: RecordingSession) -> TimeInterval {
+        if coordinator.hasRecording {
+            return coordinator.elapsedTime
         }
 
         return session.duration

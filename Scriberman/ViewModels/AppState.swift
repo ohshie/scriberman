@@ -190,10 +190,19 @@ final class AppState {
         self.newSessionViewModel.idlePromptPreferencesProvider = { [idlePromptPreferences] in
             idlePromptPreferences.settings
         }
+        let captureCoordinator = CaptureCoordinator(
+            recordingService: services.background.recordingService,
+            participant: newSessionViewModel,
+            workspaceService: services.background.workspaceService,
+            permissionService: services.main.permissionService,
+            menuBarSettings: menuBarSettings,
+            modelsReady: { [settingsViewModel] in settingsViewModel.bundlePhase == .allReady }
+        )
+        self.captureCoordinator = captureCoordinator
         let dictationModeSettings = DictationModeSettings()
         self.dictationModeSettings = dictationModeSettings
         self.dictationService = DictationService(
-            recordingService: services.background.recordingService,
+            isRecording: { captureCoordinator.phase.canPauseOrResume },
             mode: { dictationModeSettings.mode }
         )
         self.newSessionViewModel.menuBarSettings = self.menuBarSettings
@@ -231,13 +240,6 @@ final class AppState {
             settings: extensionAPISettings,
             pairingStore: extensionAPIPairingStore,
             state: { extensionAPI.state }
-        )
-        self.captureCoordinator = CaptureCoordinator(
-            viewModel: newSessionViewModel,
-            workspaceService: services.background.workspaceService,
-            permissionService: services.main.permissionService,
-            menuBarSettings: menuBarSettings,
-            modelsReady: { [settingsViewModel] in settingsViewModel.bundlePhase == .allReady }
         )
         self.captureCoordinator.discardPendingSession = { [weak self] in
             guard let self, pendingSession != nil else { return }
@@ -283,7 +285,7 @@ final class AppState {
 
     /// Recording or dictation in progress. Calendar suggestions are hidden while this is true.
     var isCaptureActive: Bool {
-        if !newSessionViewModel.isIdle {
+        if captureCoordinator.phase != .idle {
             return true
         }
         switch dictationService.state {
@@ -373,7 +375,7 @@ final class AppState {
 
     func discardPendingSession() {
         pendingSession = nil
-        if case .recording = newSessionViewModel.state {
+        if captureCoordinator.phase != .idle {
             return
         }
         newSessionViewModel.reset()
@@ -482,7 +484,7 @@ final class AppState {
     }
 
     var isWorkspaceChangeAllowed: Bool {
-        guard !spliceReservations.hasReservations, !isChangingWorkspace, newSessionViewModel.isIdle,
+        guard !spliceReservations.hasReservations, !isChangingWorkspace, captureCoordinator.phase == .idle,
               dictationService.state == .idle || dictationService.state == .prewarming,
               !jobsViewModel.isImporting, !jobsViewModel.isRetranscribing,
               !sessionDeletion.hasOperationInProgress else { return false }

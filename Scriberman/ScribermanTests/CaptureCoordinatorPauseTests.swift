@@ -1,103 +1,15 @@
-import CoreGraphics
 import Foundation
 import SwiftData
 import Testing
 @testable import Scriberman
 
-/// Pause and resume through the capture coordinator, and the view model's monitoring while paused.
+/// Pause and resume through the capture coordinator, over the fake Recording service.
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct CaptureCoordinatorPauseTests {
-    private struct Fixture {
-        let recordingService: MockRecordingService
-        let appAudioService: MockAppAudioService
-        let viewModel: NewSessionViewModel
-        let coordinator: CaptureCoordinator
-        let context: ModelContext
-        let audioSyncStore: UserDefaults
-        let cleanup: () -> Void
+    private typealias Fixture = CaptureCoordinatorTests.Fixture
 
-        /// Starts a recording. With `app`, the session captures app audio, which the idle prompt needs.
-        @MainActor
-        @discardableResult
-        func start(app: Bool = false) async throws -> CaptureStart {
-            var choice = CaptureChoice(title: "Paused")
-            if app {
-                let captured = CapturedApp(bundleID: "com.example.call", name: "Call", pid: 40, icon: nil)
-                appAudioService.runningApps = [captured]
-                choice.app = captured
-            }
-            return try await coordinator.start(choice, origin: .window, context: context).get()
-        }
-    }
-
-    private func makeFixture(transcriber: any LiveTranscribing = IdleLiveTranscriber()) throws -> Fixture {
-        let workspaceService = MockWorkspaceService()
-        let recordingService = MockRecordingService()
-        let appAudioService = MockAppAudioService()
-        let permissionService = MockPermissionService()
-        permissionService.micStatus = .granted
-        permissionService.screenRecordingStatus = .granted
-        let suiteName = "CaptureCoordinatorPauseTests-\(UUID().uuidString)"
-        let userDefaults = try #require(UserDefaults(suiteName: suiteName))
-        let workspace = Workspace(rootURL: URL(fileURLWithPath: "/tmp/workspace"))
-        workspaceService.requireWritableResult = .success(workspace)
-        workspaceService.currentWorkspaceResult = workspace
-
-        let container = try ModelContainer(
-            for: RecordingSession.self, ImportedSession.self, RecordingTranscriptSegment.self, RecordingTag.self,
-            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
-        )
-        recordingService.persistsSessionsIn = container
-        recordingService.isRecordingOverride = true
-
-        let viewModel = NewSessionViewModel(
-            workspaceService: workspaceService,
-            recordingService: recordingService,
-            audioDeviceService: MockAudioDeviceService(),
-            appAudioService: appAudioService,
-            screenCaptureService: MockScreenCaptureService(),
-            permissionService: permissionService,
-            userInputIdleProvider: NoUserInput(),
-            userDefaults: userDefaults,
-            liveTranscriptionService: transcriber
-        )
-        let menuBarSettings = MenuBarSettings(userDefaults: userDefaults)
-        viewModel.menuBarSettings = menuBarSettings
-        let coordinator = CaptureCoordinator(
-            viewModel: viewModel,
-            workspaceService: workspaceService,
-            permissionService: permissionService,
-            menuBarSettings: menuBarSettings,
-            modelsReady: { true }
-        )
-        return Fixture(
-            recordingService: recordingService,
-            appAudioService: appAudioService,
-            viewModel: viewModel,
-            coordinator: coordinator,
-            context: ModelContext(container),
-            audioSyncStore: userDefaults,
-            cleanup: { userDefaults.removePersistentDomain(forName: suiteName) }
-        )
-    }
-
-    private struct NoUserInput: UserInputIdleProviding {
-        func secondsSinceLastInput() -> TimeInterval? { nil }
-    }
-
-    private func waitUntil(timeout: Duration = .seconds(20), _ condition: () -> Bool) async {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if condition() { return }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-    }
-
-    /// Lets the 50 ms monitor loop and any pending tasks run.
-    private func settle(_ duration: Duration = .milliseconds(150)) async {
-        try? await Task.sleep(for: duration)
-    }
+    private func makeFixture() throws -> Fixture { try CaptureCoordinatorTests.makeFixture() }
 
     // MARK: - Recording
 
@@ -110,14 +22,11 @@ struct CaptureCoordinatorPauseTests {
         #expect(await fixture.coordinator.pause().succeeded)
         #expect(fixture.coordinator.phase == .paused)
         #expect(fixture.coordinator.current?.id == started.session.id)
-        #expect(fixture.viewModel.isPaused)
-        #expect(fixture.viewModel.state == .recording)
+        #expect(fixture.coordinator.hasRecording)
         #expect(fixture.recordingService.pauseCallCount == 1)
 
         #expect(await fixture.coordinator.resume().succeeded)
         #expect(fixture.coordinator.phase == .recording)
-        #expect(!fixture.viewModel.isPaused)
-        #expect(fixture.viewModel.state == .recording)
         #expect(fixture.recordingService.resumeCallCount == 1)
     }
 
@@ -129,7 +38,6 @@ struct CaptureCoordinatorPauseTests {
 
         #expect(await fixture.coordinator.resume().succeeded)
         #expect(fixture.coordinator.phase == .recording)
-        #expect(!fixture.viewModel.isPaused)
     }
 
     @Test
@@ -141,7 +49,18 @@ struct CaptureCoordinatorPauseTests {
 
         #expect(await fixture.coordinator.pause().succeeded)
         #expect(fixture.coordinator.phase == .paused)
-        #expect(fixture.viewModel.isPaused)
+    }
+
+    /// A resume or stop during the pause's wait for microphone audio cancels the pause.
+    @Test
+    func aPauseThatDoesNotTakeEffectIsRefused() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        fixture.recordingService.pauseTakesEffect = false
+
+        #expect(await fixture.coordinator.pause().failure == .notRecording)
+        #expect(fixture.coordinator.phase == .recording)
     }
 
     @Test
@@ -155,8 +74,7 @@ struct CaptureCoordinatorPauseTests {
 
         #expect(stopped?.id == started.session.id)
         #expect(fixture.coordinator.phase == .idle)
-        #expect(!fixture.viewModel.isPaused)
-        #expect(fixture.viewModel.isIdle)
+        #expect(!fixture.coordinator.hasRecording)
     }
 
     // MARK: - Starting, stopping, idle
@@ -194,26 +112,26 @@ struct CaptureCoordinatorPauseTests {
 
     @Test
     func pauseAndResumeAreRefusedWhileStopping() async throws {
-        let transcriber = GatedStopLiveTranscriber()
-        let fixture = try makeFixture(transcriber: transcriber)
+        let fixture = try makeFixture()
         defer { fixture.cleanup() }
+        let gate = AsyncGate()
+        fixture.participant.endGate = gate
         try await fixture.start()
-        await transcriber.waitUntilStarted()
         _ = await fixture.coordinator.pause()
         let coordinator = fixture.coordinator
         let context = fixture.context
         let stop = Task { await coordinator.stop(context: context)?.id }
-        await transcriber.waitUntilStopping()
+        await gate.waitUntilHolding()
         #expect(coordinator.phase == .stopping)
 
         #expect(await coordinator.pause().failure == .notRecording)
         #expect(await coordinator.resume().failure == .notRecording)
-        await transcriber.releaseStop()
+        await gate.open()
         #expect(await stop.value != nil)
         #expect(fixture.recordingService.calls == ["pause", "stop"])
     }
 
-    // MARK: - Pausing
+    // MARK: - Resume failure
 
     @Test
     func aFailedResumeStaysPausedWithItsErrorAndARetryClearsIt() async throws {
@@ -221,54 +139,61 @@ struct CaptureCoordinatorPauseTests {
         defer { fixture.cleanup() }
         try await fixture.start()
         _ = await fixture.coordinator.pause()
-        fixture.recordingService.resumeResult = false
+        fixture.recordingService.resumeError = RecordingResumeError.captureNotRestarted
 
         #expect(await fixture.coordinator.resume().failure == .resumeFailed)
         #expect(fixture.coordinator.phase == .paused)
-        #expect(fixture.viewModel.isPaused)
-        #expect(fixture.viewModel.resumeFailureMessage == "Recording could not be resumed.")
+        #expect(fixture.coordinator.resumeFailureMessage == "Recording could not be resumed.")
 
-        fixture.recordingService.resumeResult = true
+        fixture.recordingService.resumeError = nil
         #expect(await fixture.coordinator.resume().succeeded)
         #expect(fixture.coordinator.phase == .recording)
-        #expect(fixture.viewModel.resumeFailureMessage == nil)
+        #expect(fixture.coordinator.resumeFailureMessage == nil)
     }
 
-    // MARK: - Elapsed time
+    @Test
+    func theResumeFailureIsForgottenWhenTheRecordingEnds() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        _ = await fixture.coordinator.pause()
+        fixture.recordingService.resumeError = RecordingResumeError.captureNotRestarted
+        _ = await fixture.coordinator.resume()
+
+        _ = await fixture.coordinator.stop(context: fixture.context)
+
+        #expect(fixture.coordinator.resumeFailureMessage == nil)
+    }
+
+    // MARK: - Elapsed time and meters
 
     @Test
     func elapsedTimeIsTheSnapshotElapsedWhilePaused() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
         try await fixture.start()
-        fixture.recordingService.elapsedOverride = 10
-        await waitUntil { fixture.viewModel.elapsedTime == 10 }
+        fixture.recordingService.update { $0.elapsed = 10 }
+        #expect(await CaptureCoordinatorTests.eventually { fixture.coordinator.elapsedTime == 10 })
 
         _ = await fixture.coordinator.pause()
-        fixture.recordingService.elapsedOverride = 12
-        await waitUntil { fixture.viewModel.elapsedTime == 12 }
-        #expect(fixture.viewModel.elapsedTime == 12)
+        fixture.recordingService.update { $0.elapsed = 12 }
+        #expect(await CaptureCoordinatorTests.eventually { fixture.coordinator.elapsedTime == 12 })
     }
-
-    // MARK: - Meters
 
     @Test
     func meterLevelsReadZeroWhilePaused() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        fixture.recordingService.audioLevelsOverride = (mic: 0.6, app: 0.4)
-        try await fixture.start(app: true)
-        await waitUntil { fixture.viewModel.meterLevels.mic > 0 }
-        #expect(fixture.viewModel.meterLevels.mic > 0)
+        try await fixture.start()
+        fixture.recordingService.update { $0.levels = RecordingLevels(mic: 0.6, app: 0.4) }
+        #expect(await CaptureCoordinatorTests.eventually { fixture.coordinator.meterLevels.mic > 0 })
 
         _ = await fixture.coordinator.pause()
-        await settle()
-        #expect(fixture.viewModel.meterLevels.mic == 0)
-        #expect(fixture.viewModel.meterLevels.app == 0)
+        #expect(fixture.coordinator.meterLevels.mic == 0)
+        #expect(fixture.coordinator.meterLevels.app == 0)
 
         _ = await fixture.coordinator.resume()
-        await waitUntil { fixture.viewModel.meterLevels.mic > 0 }
-        #expect(fixture.viewModel.meterLevels.mic > 0)
+        #expect(fixture.coordinator.meterLevels.mic == 0.6)
     }
 
     // MARK: - Toggle
@@ -307,92 +232,6 @@ struct CaptureCoordinatorPauseTests {
     ])
     func onlyARunningOrPausedRecordingCanBePausedOrResumed(phase: CaptureCoordinator.Phase, expected: Bool) {
         #expect(phase.canPauseOrResume == expected)
-    }
-
-    // MARK: - Idle prompt
-
-    private func idleSettings(threshold: TimeInterval, allIdle: Bool = true, autoStop: Bool = false) -> IdlePromptSettings {
-        IdlePromptSettings(
-            isEnabled: true,
-            watchAppAudio: true,
-            watchMicAudio: true,
-            watchUserInput: false,
-            requiresAllSourcesIdle: allIdle,
-            idleThreshold: threshold,
-            autoStopEnabled: autoStop,
-            autoStopDelay: 0.05
-        )
-    }
-
-    @Test(arguments: [true, false])
-    func theIdlePromptAppearsDuringAPauseAndAResumeClosesIt(allIdle: Bool) async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        // Long enough that a slow snapshot after the resume still sees the resume as recent.
-        let rules = idleSettings(threshold: 30, allIdle: allIdle)
-        fixture.viewModel.idlePromptPreferencesProvider = { rules }
-        // Both sources were last active at the start, an hour ago; nothing heard while paused counts.
-        let startedAt = Date().addingTimeInterval(-3_600)
-        fixture.recordingService.startedAtOverride = startedAt
-        fixture.recordingService.activityTimestampsOverride = (startedAt, startedAt)
-        try await fixture.start(app: true)
-        _ = await fixture.coordinator.pause()
-
-        await waitUntil { fixture.viewModel.isIdlePromptVisible }
-        #expect(fixture.viewModel.isIdlePromptVisible)
-
-        _ = await fixture.coordinator.resume()
-        await waitUntil { !fixture.viewModel.isIdlePromptVisible }
-        #expect(!fixture.viewModel.isIdlePromptVisible)
-        await settle(.milliseconds(200))
-        #expect(!fixture.viewModel.isIdlePromptVisible)
-    }
-
-    /// With no activity on either source, idleness counts from the snapshot's start time.
-    @Test
-    func theIdlePromptMeasuresIdlenessFromTheSnapshotStartTime() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        let rules = idleSettings(threshold: 600)
-        fixture.viewModel.idlePromptPreferencesProvider = { rules }
-        fixture.recordingService.startedAtOverride = Date().addingTimeInterval(-3_600)
-        try await fixture.start(app: true)
-
-        await waitUntil { fixture.viewModel.isIdlePromptVisible }
-        #expect(fixture.viewModel.isIdlePromptVisible)
-    }
-
-    @Test
-    func theIdleAutoStopStopsAPausedRecording() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        let rules = idleSettings(threshold: 0.1, autoStop: true)
-        fixture.viewModel.idlePromptPreferencesProvider = { rules }
-        let coordinator = fixture.coordinator
-        let context = fixture.context
-        var stopped: UUID?
-        fixture.viewModel.onIdlePromptStopRequested = { stopped = await coordinator.stop(context: context)?.id }
-        let started = try await fixture.start(app: true)
-        _ = await coordinator.pause()
-
-        await waitUntil { stopped != nil }
-
-        #expect(stopped == started.session.id)
-        #expect(coordinator.phase == .idle)
-    }
-
-    // MARK: - Lifecycle
-
-    @Test
-    func aPausedRecordingStillCountsAsRecordingForLifecycleChecks() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        try await fixture.start()
-        _ = await fixture.coordinator.pause()
-
-        // Sleep, quit and the menu read `.recording`; the calendar reads `isIdle`.
-        #expect(fixture.viewModel.state == .recording)
-        #expect(!fixture.viewModel.isIdle)
     }
 }
 

@@ -6,7 +6,7 @@ import SwiftData
 
 private let recordingAudioObjectSystemObjectID = AudioObjectID(kAudioObjectSystemObject)
 
-enum RecordingError: LocalizedError {
+enum RecordingError: LocalizedError, Equatable, Sendable {
     case alreadyRecording
     case microphoneDenied
     case invalidWorkspaceAccess
@@ -98,6 +98,9 @@ actor RecordingService: RecordingServiceProtocol {
     typealias CaptureSessionStarter = @Sendable (CaptureSessionStart) async throws -> Void
     /// Waits between two snapshots. Injected so tests can tick snapshots by hand.
     typealias SnapshotSleep = @Sendable (Duration) async throws -> Void
+    /// Calls its argument on every change to the audio devices or the default input, until the
+    /// returned closure is called.
+    typealias HardwareChangeObserver = @Sendable (@escaping @Sendable () async -> Void) -> @Sendable () -> Void
     /// Writes a session's failure log. It reads the unified log and takes seconds, so the service
     /// calls it off its own executor.
     typealias FailureLogWriter = @Sendable (SessionFailureLogWriter.Failure, Workspace) -> Void
@@ -219,10 +222,6 @@ actor RecordingService: RecordingServiceProtocol {
     /// How many times capture was restarted mid-recording. Persisted onto the session at stop so
     /// an interrupted recording is discoverable when reviewed, not only in the log.
     private(set) var captureRestartCount = 0
-#if DEBUG
-    /// Overrides the write-failure total read at stop. Test seam only.
-    private var writeFailureOverrideForTesting: Int?
-#endif
     /// Advanced at each recording start. An operation that suspended compares it with the value it
     /// started with, so a late completion never acts on a later recording.
     private var recordingGeneration = 0
@@ -288,9 +287,10 @@ actor RecordingService: RecordingServiceProtocol {
     // nonisolated(unsafe): initialized once and used for CoreAudio C callback registration/removal lifecycle.
     // @Sendable: the macOS 27 SDK takes the listener as `sending`; the block only captures a weak
     // reference to this actor and hops onto it, so sharing it with CoreAudio's queue is safe.
-    nonisolated(unsafe) private var hardwarePropertyListener: SendableAudioObjectPropertyListenerBlock?
-    nonisolated(unsafe) private var hasRegisteredHardwareListeners = false
-    private let hardwareListenerQueue: DispatchQueue
+    private let observeHardwareChanges: HardwareChangeObserver
+    /// Ends the hardware observation of the running recording. Nil while none is observed.
+    // nonisolated(unsafe): set and cleared on the actor; read once more by `deinit`.
+    nonisolated(unsafe) private var endHardwareObservation: (@Sendable () -> Void)?
 
     /// Where the service is in a recording's life. Each transition is written before the first
     /// `await` of the method that makes it, so concurrent callers see it straight away.
@@ -326,9 +326,6 @@ actor RecordingService: RecordingServiceProtocol {
     }
 
     private var audioLevelValue: Float = 0
-#if DEBUG
-    private var stopRecordingCallCount = 0
-#endif
 
     init(
         workspaceService: WorkspaceServiceProtocol,
@@ -357,7 +354,8 @@ actor RecordingService: RecordingServiceProtocol {
         captureHealthSleep: @escaping SnapshotSleep = { try await Task.sleep(for: $0) },
         writeSessionFailureLog: @escaping FailureLogWriter = { SessionFailureLogWriter().write($0, in: $1) },
         startCheck: StartCheck = .standard,
-        audioSyncConfig: AudioSyncConfig = AudioSyncConfig()
+        audioSyncConfig: AudioSyncConfig = AudioSyncConfig(),
+        hardwareChanges: @escaping HardwareChangeObserver = CoreAudioHardwareChanges.observe
     ) {
         self.startCheck = startCheck
         self.audioSyncConfig = audioSyncConfig
@@ -378,7 +376,6 @@ actor RecordingService: RecordingServiceProtocol {
         self.now = now
         self.hostNow = hostNow
         self.startCaptureSession = captureSessionStarter
-        self.hardwareListenerQueue = DispatchQueue(label: "Scriberman.RecordingService.HardwareListeners")
         let mixdownCoordinator = mixdownCoordinator ?? RecordingMixdownCoordinator(
             workspaceService: workspaceService,
             modelContainer: modelContainer
@@ -391,117 +388,17 @@ actor RecordingService: RecordingServiceProtocol {
                 modelContainer: modelContainer
             )
         )
-        self.hardwarePropertyListener = { [weak self] _, _ in
-            Task {
-                await self?.handleHardwareChange()
-            }
-        }
-
+        self.observeHardwareChanges = hardwareChanges
     }
 
     deinit {
-        if hasRegisteredHardwareListeners,
-           let hardwarePropertyListener {
-            var devicesAddress = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDevices,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            _ = withUnsafePointer(to: &devicesAddress) { addressPointer in
-                AudioObjectRemovePropertyListenerBlock(
-                    recordingAudioObjectSystemObjectID,
-                    addressPointer,
-                    hardwareListenerQueue,
-                    hardwarePropertyListener
-                )
-            }
-            var defaultInputAddress = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultInputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            _ = withUnsafePointer(to: &defaultInputAddress) { addressPointer in
-                AudioObjectRemovePropertyListenerBlock(
-                    recordingAudioObjectSystemObjectID,
-                    addressPointer,
-                    hardwareListenerQueue,
-                    hardwarePropertyListener
-                )
-            }
-        }
+        endHardwareObservation?()
     }
 
     func isRecording() async -> Bool {
         isRecordingValue
     }
 
-    #if DEBUG
-    func stopRecordingCallCountForTesting() -> Int {
-        stopRecordingCallCount
-    }
-
-    func setRecordingStateForTesting(
-        isRecording: Bool,
-        recordingIdentifier: String? = nil,
-        recordingWorkspaceRootURL: URL? = nil,
-        recordingCreatedAt: Date? = nil,
-        recordingFolderURL: URL? = nil,
-        pendingTitle: String? = nil,
-        currentSessionID: UUID? = nil,
-        screenCaptureSession: (any ScreenCaptureSessionControlling)? = nil,
-        videoStartHostTime: HostNanoseconds? = nil,
-        shouldSkipScreenMux: Bool = false,
-        activeAppFileURL: URL? = nil,
-        activeAppProcessID: pid_t? = nil,
-        liveAudioContinuation: AsyncStream<LiveAudioChunk>.Continuation? = nil
-    ) {
-        self.captureGates = RecordingCaptureGates(hostNow: hostNow)
-        self.recordingGeneration += 1
-        self.liveAudioContinuation = liveAudioContinuation
-        self.activeAppSource = if let activeAppFileURL, let activeAppProcessID {
-            UnifiedCaptureSession.AppSource(fileURL: activeAppFileURL, processID: activeAppProcessID)
-        } else { nil }
-        self.lifecycleState = isRecording ? .recording : .idle
-        self.recordingIdentifier = recordingIdentifier
-        self.recordingWorkspaceRootURL = recordingWorkspaceRootURL
-        self.recordingCreatedAt = recordingCreatedAt
-        self.recordingFolderURL = recordingFolderURL
-        self.pendingTitle = pendingTitle
-        self.currentSessionID = currentSessionID
-        self.screenCaptureSession = screenCaptureSession
-        self.videoStartHostTime = videoStartHostTime
-        self.shouldSkipScreenMux = shouldSkipScreenMux
-    }
-
-    func setMicRecoveryStateForTesting(desiredMicDeviceUID: String?, micFileURL: URL?, fallbackMicDeviceUID: String? = nil) {
-        self.desiredMicDeviceUID = desiredMicDeviceUID
-        self.fallbackMicDeviceUID = fallbackMicDeviceUID
-        self.micFileURL = micFileURL
-    }
-
-    func setCaptureRestartCountForTesting(_ count: Int) {
-        captureRestartCount = count
-    }
-
-    /// Test seam: write failures originate inside `AudioFileStreamer`'s private queue, so a test
-    /// cannot provoke them through the service.
-    func setWriteFailureOverrideForTesting(_ count: Int?) {
-        writeFailureOverrideForTesting = count
-    }
-
-    func setUnifiedCaptureSessionForTesting(_ session: UnifiedCaptureSession?) {
-        self.unifiedCaptureSession = session
-        self.unifiedConfiguredMicDeviceID = resolveDeviceID(for: session?.currentMicDeviceUID)
-    }
-
-    func simulateHardwareChangeForTesting() async {
-        await handleHardwareChange()
-    }
-
-    func cleanupRecordingStateForTesting(deleteScreenTmpVideo: Bool = true) async {
-        await cleanupRecordingState(deleteScreenTmpVideo: deleteScreenTmpVideo)
-    }
-    #endif
 
     func audioLevel() async -> Float {
         let levels = await audioLevels()
@@ -1150,7 +1047,7 @@ actor RecordingService: RecordingServiceProtocol {
             }
             return nil
         }
-        send(.ending(RecordingEnding(sessionID: sessionID, reason: .requested)))
+        send(.ending(RecordingEnding(sessionID: sessionID, reason: .requested, error: takePendingError())))
         return sessionID
     }
 
@@ -1361,12 +1258,8 @@ actor RecordingService: RecordingServiceProtocol {
     /// stop and returns its result, so teardown and finalization run once per recording.
     ///
     /// A stop cancels a pause waiting for the first microphone audio, and waits for a resume.
-    @discardableResult
-    func stop() async -> UUID? {
-#if DEBUG
-        stopRecordingCallCount += 1
-#endif
-        return await stop(reason: .requested)
+    func stop() async {
+        _ = await stop(reason: .requested)
     }
 
     /// Stops as `stop()` does. The ending carries `reason` when this call is the one that stops.
@@ -1427,7 +1320,7 @@ actor RecordingService: RecordingServiceProtocol {
         }
         let sessionID = await saveAndScheduleFinalization()
         if let reason {
-            send(.ending(RecordingEnding(sessionID: sessionID, reason: reason)))
+            send(.ending(RecordingEnding(sessionID: sessionID, reason: reason, error: takePendingError())))
         }
         return sessionID
     }
@@ -1441,12 +1334,7 @@ actor RecordingService: RecordingServiceProtocol {
         let micFramesAtStop = unifiedCaptureSession?.micFramesWritten
         // Write failures are read here for the same reason: the counters live on the capture
         // sessions, which are released below.
-        var writeFailuresAtStop = (unifiedCaptureSession?.micWriteFailureCount ?? 0) + (unifiedCaptureSession?.appWriteFailureCount ?? 0)
-#if DEBUG
-        if let writeFailureOverrideForTesting {
-            writeFailuresAtStop = writeFailureOverrideForTesting
-        }
-#endif
+        let writeFailuresAtStop = (unifiedCaptureSession?.micWriteFailureCount ?? 0) + (unifiedCaptureSession?.appWriteFailureCount ?? 0)
         if writeFailuresAtStop > 0 {
             logger.warning(
                 "Recording finished with \(writeFailuresAtStop, privacy: .public) audio write failure(s). Captured audio is intact; the failed intervals are silence."
@@ -1910,7 +1798,8 @@ actor RecordingService: RecordingServiceProtocol {
         (captureGates.mic.arrivalCount, appAudioURL == nil ? nil : captureGates.app.arrivalCount)
     }
 
-    func consumePendingError() async -> RecordingError? {
+    /// The error capture reported and no restart or resume has spent, cleared as it is read.
+    private func takePendingError() -> RecordingError? {
         defer { pendingError = nil }
         return pendingError
     }
@@ -1919,7 +1808,8 @@ actor RecordingService: RecordingServiceProtocol {
         screenCaptureSession != nil
     }
 
-    func retargetMic(desiredDeviceUID: String?) async {
+    func retargetMic(_ device: AudioInputDevice?) async {
+        let desiredDeviceUID = device?.uid
         guard isRecordingValue else {
             return
         }
@@ -2270,76 +2160,15 @@ actor RecordingService: RecordingServiceProtocol {
     }
 
     private func registerMicHardwareListeners() {
-        guard !hasRegisteredHardwareListeners,
-              let hardwarePropertyListener
-        else {
-            return
+        guard endHardwareObservation == nil else { return }
+        endHardwareObservation = observeHardwareChanges { [weak self] in
+            await self?.handleHardwareChange()
         }
-        var devicesAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        _ = withUnsafePointer(to: &devicesAddress) { addressPointer in
-            AudioObjectAddPropertyListenerBlock(
-                recordingAudioObjectSystemObjectID,
-                addressPointer,
-                hardwareListenerQueue,
-                hardwarePropertyListener
-            )
-        }
-
-        var defaultInputAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        _ = withUnsafePointer(to: &defaultInputAddress) { addressPointer in
-            AudioObjectAddPropertyListenerBlock(
-                recordingAudioObjectSystemObjectID,
-                addressPointer,
-                hardwareListenerQueue,
-                hardwarePropertyListener
-            )
-        }
-        hasRegisteredHardwareListeners = true
     }
 
     private func deregisterMicHardwareListeners() {
-        guard hasRegisteredHardwareListeners,
-              let hardwarePropertyListener
-        else {
-            return
-        }
-
-        var devicesAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        _ = withUnsafePointer(to: &devicesAddress) { addressPointer in
-            AudioObjectRemovePropertyListenerBlock(
-                recordingAudioObjectSystemObjectID,
-                addressPointer,
-                hardwareListenerQueue,
-                hardwarePropertyListener
-            )
-        }
-
-        var defaultInputAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        _ = withUnsafePointer(to: &defaultInputAddress) { addressPointer in
-            AudioObjectRemovePropertyListenerBlock(
-                recordingAudioObjectSystemObjectID,
-                addressPointer,
-                hardwareListenerQueue,
-                hardwarePropertyListener
-            )
-        }
-        hasRegisteredHardwareListeners = false
+        endHardwareObservation?()
+        endHardwareObservation = nil
     }
 
     /// The earlier of the two audio start times, which the timeline mixdown is anchored to.
@@ -2391,4 +2220,39 @@ actor RecordingService: RecordingServiceProtocol {
         )
     }
 
+}
+
+/// Audio device and default-input changes, from CoreAudio property listeners on the system object.
+enum CoreAudioHardwareChanges {
+    static let observe: RecordingService.HardwareChangeObserver = { onChange in
+        let queue = DispatchQueue(label: "Scriberman.RecordingService.HardwareListeners")
+        // @Sendable: the macOS 27 SDK takes the listener as `sending`; the block only starts a task
+        // that calls `onChange`, so sharing it with CoreAudio's queue is safe.
+        let listener: SendableAudioObjectPropertyListenerBlock = { _, _ in
+            Task { await onChange() }
+        }
+        let selectors = [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultInputDevice]
+        for selector in selectors {
+            var address = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = withUnsafePointer(to: &address) {
+                AudioObjectAddPropertyListenerBlock(recordingAudioObjectSystemObjectID, $0, queue, listener)
+            }
+        }
+        return {
+            for selector in selectors {
+                var address = AudioObjectPropertyAddress(
+                    mSelector: selector,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                _ = withUnsafePointer(to: &address) {
+                    AudioObjectRemovePropertyListenerBlock(recordingAudioObjectSystemObjectID, $0, queue, listener)
+                }
+            }
+        }
+    }
 }

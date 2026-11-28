@@ -286,16 +286,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
 
-        switch appState.newSessionViewModel.state {
-        case .idle:
+        let coordinator = appState.captureCoordinator
+        switch coordinator.phase {
+        case .idle, .starting:
             appState.audioDeviceService.refreshDevices()
             appState.appAudioService.refreshRunningApps()
             addIdleItems(to: menu)
-        case .recording:
+        case .recording, .paused, .stopping:
             for item in Self.recordingMenuItems(
-                duration: appState.newSessionViewModel.elapsedTime,
-                isPaused: appState.newSessionViewModel.isPaused,
-                canPauseOrResume: appState.captureCoordinator.phase.canPauseOrResume,
+                duration: coordinator.elapsedTime,
+                isPaused: coordinator.phase == .paused,
+                canPauseOrResume: coordinator.phase.canPauseOrResume,
                 target: self
             ) {
                 menu.addItem(item)
@@ -573,7 +574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
 
-        if case .recording = appState.newSessionViewModel.state {
+        if appState.captureCoordinator.hasRecording {
             appState.newSessionViewModel.reset()
         }
     }
@@ -587,11 +588,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return false
         }
 
-        if case .recording = appState.newSessionViewModel.state {
-            return true
-        }
-
-        return false
+        return appState.captureCoordinator.hasRecording
     }
 
     /// Connects the idle prompt's presentation and actions to the floating panel. Called

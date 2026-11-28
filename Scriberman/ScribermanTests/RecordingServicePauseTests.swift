@@ -292,6 +292,23 @@ struct RecordingServicePauseTests {
         func defaultInputDeviceID() -> AudioDeviceID? { devices.first?.id }
         func isAlive(deviceID _: AudioDeviceID) -> Bool { true }
         func isPrivateAggregate(deviceID _: AudioDeviceID) -> Bool { false }
+
+        private let lock = NSLock()
+        private var onChange: (@Sendable () async -> Void)?
+        /// Whether the service observes hardware changes, as it does while a recording runs.
+        var isObserved: Bool { lock.withLock { onChange != nil } }
+        /// The service's hardware-change seam, wired to `change()`.
+        var observe: RecordingService.HardwareChangeObserver {
+            { [self] onChange in
+                lock.withLock { self.onChange = onChange }
+                return { [self] in lock.withLock { self.onChange = nil } }
+            }
+        }
+        /// Reports a device or default-input change, as CoreAudio does, and returns once the
+        /// service has handled it. Nothing happens while the service does not observe.
+        func change() async {
+            await lock.withLock { onChange }?()
+        }
     }
 
     /// The starts the fixture made, newest last.
@@ -527,7 +544,8 @@ struct RecordingServicePauseTests {
             captureHealthSleep: { try await healthTicker.sleep($0) },
             writeSessionFailureLog: { failure, _ in failureLogs.write(failure) },
             startCheck: check,
-            audioSyncConfig: AudioSyncConfig(store: flags)
+            audioSyncConfig: AudioSyncConfig(store: flags),
+            hardwareChanges: hardware.observe
         )
         return Fixture(
             service: service, container: container, workspace: workspace, time: time, captures: captures,
@@ -556,7 +574,7 @@ struct RecordingServicePauseTests {
         try fixture.sendMic(Self.paused)
         try await fixture.service.resume()
         try fixture.sendMic(Self.after)
-        #expect(await fixture.service.stop() == id)
+        #expect(await fixture.service.stopReturningSession() == id)
         let saved = try fixture.session(id)
         #expect(saved.appAudioURL == nil)
         #expect(try samples(saved.micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
@@ -576,7 +594,7 @@ struct RecordingServicePauseTests {
         let start = fixture.time.host.nanoseconds
         try fixture.sendMic(Self.before)
         fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         fixture.time.advance(ms: 1_000)
         try fixture.sendMic(Self.after)
         await fixture.service.pause()
@@ -584,9 +602,9 @@ struct RecordingServicePauseTests {
         try fixture.sendMic(Self.paused)
         try await fixture.service.resume()
         fixture.hardware.plug("device-b", id: 4)
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         try fixture.sendMic(Self.before)
-        #expect(await fixture.service.stop() == id)
+        #expect(await fixture.service.stopReturningSession() == id)
 
         let chunks = await fixture.chunks()
         #expect(sequence(chunks, .mic) == ["audio", "audio", "1", "audio"])
@@ -659,7 +677,7 @@ struct RecordingServicePauseTests {
         let recorder = SnapshotRecorder(await fixture.service.events())
         await fixture.service.pause()
         try await fixture.service.resume()
-        #expect(await fixture.service.stop() == nil)
+        #expect(await fixture.service.stopReturningSession() == nil)
         #expect(await fixture.service.isPaused() == false)
 
         let id = try await fixture.start()
@@ -674,11 +692,11 @@ struct RecordingServicePauseTests {
         #expect(await fixture.service.isPaused() == false)
 
         await fixture.service.pause()
-        #expect(await fixture.service.stop() == id)
+        #expect(await fixture.service.stopReturningSession() == id)
         #expect(await fixture.service.isPaused() == false)
         await fixture.service.pause()
         try await fixture.service.resume()
-        #expect(await fixture.service.stop() == nil)
+        #expect(await fixture.service.stopReturningSession() == nil)
         #expect(await fixture.service.isPaused() == false)
 
         #expect(await eventually { recorder.phases.last == .idle && recorder.phases.count > 1 })
@@ -698,7 +716,7 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start()
         #expect(await fixture.service.isPaused() == false)
         try fixture.sendMic(Self.before)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1))
     }
 
@@ -751,7 +769,7 @@ struct RecordingServicePauseTests {
         #expect(counts.mic == 4)
         #expect(counts.app == 4)
 
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         let session = try fixture.session(id)
         let expected = run(Self.before, 1) + run(Self.after, 1)
         for path in [session.micAudioURL, try #require(session.appAudioURL)] {
@@ -826,7 +844,7 @@ struct RecordingServicePauseTests {
             }
         }
 
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         let saved = try fixture.session(id)
         let expected = [Float](repeating: Self.before, count: whilePaused ? 960 : 1_440)
         #expect(try samples(saved.micAudioURL) == expected)
@@ -849,7 +867,7 @@ struct RecordingServicePauseTests {
         fixture.time.advance(ms: 60_000)
         try? await fixture.service.resume()
         fixture.time.advance(ms: 5_000)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         #expect(abs(try fixture.session(id).duration - 15) < 0.001)
     }
 
@@ -865,7 +883,7 @@ struct RecordingServicePauseTests {
         // Teardown takes time; it belongs to neither the recording nor the pause.
         let time = fixture.time
         fixture.captures.setOnStop { time.advance(ms: 3_000) }
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         #expect(abs(try fixture.session(id).duration - 10) < 0.001)
     }
 
@@ -881,7 +899,7 @@ struct RecordingServicePauseTests {
         }
         await fixture.service.pause()
         fixture.time.advance(ms: 600_000)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         let session = try fixture.session(id)
         #expect(session.partiallyCoveredSources == nil)
         #expect(abs(session.duration - 2) < 0.001)
@@ -896,7 +914,7 @@ struct RecordingServicePauseTests {
         fixture.time.advance(ms: 60_000)
         await fixture.service.pause()
         fixture.time.advance(ms: 600_000)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         #expect(try fixture.session(id).partiallyCoveredSources == ["mic"])
     }
 
@@ -1019,7 +1037,7 @@ struct RecordingServicePauseTests {
         #expect(fixture.captures.unified.count == 2)
         let replacement = try #require(fixture.captures.unified.last)
         try fixture.sendUnified(Self.after, to: replacement)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         let session = try fixture.session(id)
         let expected = run(Self.before, 1) + run(Self.after, 1)
         #expect(try samples(session.micAudioURL) == expected)
@@ -1057,7 +1075,7 @@ struct RecordingServicePauseTests {
 
         try await fixture.service.resume()
         try fixture.sendUnified(Self.after, to: try #require(fixture.captures.unified.last))
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         let session = try fixture.session(id)
         #expect(try samples(session.micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
         #expect(try samples(session.appAudioURL) == run(Self.after, 1))
@@ -1098,7 +1116,7 @@ struct RecordingServicePauseTests {
         #expect(await fixture.service.isPaused())
         try await fixture.service.resume()
         try fixture.sendUnified(Self.after, to: try #require(fixture.captures.unified.last))
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
 
@@ -1124,7 +1142,7 @@ struct RecordingServicePauseTests {
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
         if operation == .unifiedHardwareChange {
             fixture.captures.failUpdates(1)
-            await fixture.service.retargetMic(desiredDeviceUID: "device-b")
+            await fixture.service.retargetMic(AudioInputDevice(id: 0, uid: "device-b", name: "device-b"))
         }
         if paused {
             await fixture.service.pause()
@@ -1149,8 +1167,8 @@ struct RecordingServicePauseTests {
         }
         return Task {
             switch operation {
-            case .unifiedRetarget: await service.retargetMic(desiredDeviceUID: "device-b")
-            case .unifiedHardwareChange, .unifiedRemoval, .unifiedReturn: await service.simulateHardwareChangeForTesting()
+            case .unifiedRetarget: await service.retargetMic(AudioInputDevice(id: 0, uid: "device-b", name: "device-b"))
+            case .unifiedHardwareChange, .unifiedRemoval, .unifiedReturn: await fixture.hardware.change()
             case .restartInPlace: _ = await service.restartAudioCaptureInPlace()
             case .unifiedResume: try? await service.resume()
             }
@@ -1174,7 +1192,7 @@ struct RecordingServicePauseTests {
             switch interleaving {
             case .pause: await service.pause()
             case .resume: try? await service.resume()
-            case .stop: return await service.stop()
+            case .stop: return await service.stopReturningSession()
             }
             return nil
         }
@@ -1204,7 +1222,7 @@ struct RecordingServicePauseTests {
                 try? await fixture.service.resume()
             }
             try fixture.sendUnified(Self.after, to: try #require(fixture.captures.unified.last))
-            let id = try #require(await fixture.service.stop())
+            let id = try #require(await fixture.service.stopReturningSession())
             let session = try fixture.session(id)
             let expected = run(Self.before, 1) + run(Self.after, 1)
             #expect(try samples(session.micAudioURL) == expected)
@@ -1222,9 +1240,9 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start(appProcessID: source.pid)
         fixture.suspender.arm(.streamUpdate)
         let service = fixture.service
-        let first = Task { await service.retargetMic(desiredDeviceUID: "device-b") }
+        let first = Task { await service.retargetMic(AudioInputDevice(id: 0, uid: "device-b", name: "device-b")) }
         #expect(await fixture.suspender.waitUntilHolding())
-        let second = Task { await service.retargetMic(desiredDeviceUID: "device-c") }
+        let second = Task { await service.retargetMic(AudioInputDevice(id: 0, uid: "device-c", name: "device-c")) }
         try await Task.sleep(for: .milliseconds(50))
         fixture.suspender.release()
         await first.value
@@ -1251,7 +1269,7 @@ struct RecordingServicePauseTests {
         #expect(await first.value)
         #expect(await second.value)
         #expect(fixture.captures.unified.count == 2)
-        let id = try #require(await service.stop())
+        let id = try #require(await service.stopReturningSession())
         #expect(try fixture.session(id).captureInterruptionCount == 1)
     }
 
@@ -1280,14 +1298,35 @@ struct RecordingServicePauseTests {
         let afterResume = await fixture.service.captureHealthSnapshot()
         #expect(afterResume.streamFailureCount == 1)
         #expect(afterResume.handledStreamFailureCount == 1)
-        #expect(await fixture.service.consumePendingError() == nil)
 
         try #require(fixture.captures.unified.last).handleStreamStoppedForTesting(StubFailure())
         await waitForStreamFailures(2, on: fixture.service)
         let later = await fixture.service.captureHealthSnapshot()
         #expect(later.handledStreamFailureCount == 1)
-        #expect(await fixture.service.consumePendingError() != nil)
-        _ = await fixture.service.stop()
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        await fixture.service.stop()
+        #expect(await eventually { recorder.endings.count == 1 })
+        #expect(recorder.endings.first?.error == .captureInterrupted(detail: StubFailure().localizedDescription))
+    }
+
+    /// A stream failure a resume handled is spent with it: the ending carries no error.
+    @Test(arguments: Source.allCases)
+    func aFailureResumeHandledLeavesTheEndingWithoutAnError(source: Source) async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.start(appProcessID: source.pid)
+        let original = try #require(fixture.captures.unified.last)
+        try fixture.sendUnified(Self.before, to: original)
+        await fixture.service.pause()
+        original.handleStreamStoppedForTesting(StubFailure())
+        await waitForStreamFailures(1, on: fixture.service)
+        try await fixture.service.resume()
+
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        await fixture.service.stop()
+
+        #expect(await eventually { recorder.endings.count == 1 })
+        #expect(recorder.endings.first?.error == nil)
     }
 
     @Test(arguments: Source.allCases)
@@ -1316,17 +1355,17 @@ struct RecordingServicePauseTests {
         try fixture.sendUnified(Self.before, to: session)
 
         fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(fixture.captures.updatedMicDeviceUIDs == [nil])
         try fixture.sendUnified(Self.after, to: session)
 
         fixture.hardware.plug("device-b", id: 4)
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(fixture.captures.updatedMicDeviceUIDs == [nil, "device-b"])
         try fixture.sendUnified(Self.before, to: session)
 
         #expect(fixture.captures.unified.count == 1)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         let expected = run(Self.before, 1) + run(Self.after, 1) + run(Self.before, 1)
         #expect(try samples(fixture.session(id).micAudioURL) == expected)
         if source == .micAndApp { #expect(try samples(fixture.session(id).appAudioURL) == expected) }
@@ -1343,11 +1382,11 @@ struct RecordingServicePauseTests {
 
         fixture.hardware.unplug("device-b")
         fixture.hardware.plug("device-b", id: 4)
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
 
         #expect(fixture.captures.updatedMicDeviceUIDs == [nil, "device-b"])
         #expect(session.currentMicDeviceUID == "device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(fixture.captures.updatedMicDeviceUIDs == [nil, "device-b"])
         _ = await fixture.service.stop()
     }
@@ -1362,7 +1401,7 @@ struct RecordingServicePauseTests {
         let atStart = await fixture.service.captureHealthSnapshot().lastMicTransition
 
         fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         let afterRemoval = try #require(await fixture.service.captureHealthSnapshot().lastMicTransition)
         #expect(afterRemoval.number > (atStart?.number ?? 0))
 
@@ -1370,7 +1409,7 @@ struct RecordingServicePauseTests {
         #expect(await fixture.service.captureHealthSnapshot().lastMicTransition == afterRemoval)
 
         fixture.hardware.plug("device-b", id: 4)
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         let afterReturn = try #require(await fixture.service.captureHealthSnapshot().lastMicTransition)
         #expect(afterReturn.number > afterRemoval.number)
         _ = await fixture.service.stop()
@@ -1405,7 +1444,7 @@ struct RecordingServicePauseTests {
         try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
 
         #expect(fixture.captures.updatedMicDeviceUIDs.isEmpty)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         let expected = run(Self.before, 1) + run(Self.after, 1) + run(Self.before, 1)
         #expect(try samples(fixture.session(id).micAudioURL) == expected)
     }
@@ -1424,17 +1463,17 @@ struct RecordingServicePauseTests {
         case .removal:
             fixture.hardware.unplug("device-b")
             if hold { fixture.suspender.arm(.streamUpdate) }
-            return Task { await service.simulateHardwareChangeForTesting() }
+            return Task { await fixture.hardware.change() }
         case .returnUnderNewID:
             fixture.hardware.plug("device-b", id: 4)
             if hold { fixture.suspender.arm(.streamUpdate) }
-            return Task { await service.simulateHardwareChangeForTesting() }
+            return Task { await fixture.hardware.change() }
         case .restart:
             if hold { fixture.suspender.arm(.captureStart) }
             return Task { _ = await service.restartAudioCaptureInPlace() }
         case .retargetToC:
             if hold { fixture.suspender.arm(.streamUpdate) }
-            return Task { await service.retargetMic(desiredDeviceUID: "device-c") }
+            return Task { await service.retargetMic(AudioInputDevice(id: 0, uid: "device-c", name: "device-c")) }
         }
     }
 
@@ -1483,7 +1522,7 @@ struct RecordingServicePauseTests {
         #expect(await fixture.service.micCaptureTarget() == MicCaptureTarget(deviceUID: device))
         #expect(fixture.captures.liveSessionCount == 1)
         try fixture.sendUnified(Self.after, to: session)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         let expected = run(Self.before, 1) + run(Self.after, 1)
         #expect(try samples(fixture.session(id).micAudioURL) == expected)
         if source == .micAndApp { #expect(try samples(fixture.session(id).appAudioURL) == expected) }
@@ -1529,7 +1568,7 @@ struct RecordingServicePauseTests {
         try send(Self.paused)
 
         fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
 
             #expect(fixture.captures.updatedMicDeviceUIDs == [nil])
 
@@ -1538,7 +1577,7 @@ struct RecordingServicePauseTests {
 
         try await fixture.service.resume()
         try send(Self.after)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
 
@@ -1554,7 +1593,7 @@ struct RecordingServicePauseTests {
         let service = fixture.service
         fixture.hardware.unplug("device-b")
         fixture.suspender.arm(.streamUpdate)
-        let removal = Task { await service.simulateHardwareChangeForTesting() }
+        let removal = Task { await fixture.hardware.change() }
         #expect(await fixture.suspender.waitUntilHolding())
 
         let resume = Task { try await service.resume() }
@@ -1585,7 +1624,7 @@ struct RecordingServicePauseTests {
         let resume = Task { try await service.resume() }
         #expect(await fixture.suspender.waitUntilHolding())
         fixture.hardware.unplug("device-b")
-        let removal = Task { await service.simulateHardwareChangeForTesting() }
+        let removal = Task { await fixture.hardware.change() }
         try await Task.sleep(for: .milliseconds(50))
         fixture.suspender.release()
         // The restart is done; the removal's update is held, and the clocks stay closed.
@@ -1601,7 +1640,7 @@ struct RecordingServicePauseTests {
         #expect(session.currentMicDeviceUID == nil)
         await removal.value
         try fixture.sendUnified(Self.after, to: session)
-        let id = try #require(await service.stop())
+        let id = try #require(await service.stopReturningSession())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
 
@@ -1615,7 +1654,7 @@ struct RecordingServicePauseTests {
 
         fixture.captures.failUpdates(1)
         fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(fixture.captures.unified.last?.currentMicDeviceUID == "device-b")
 
         fixture.captures.failStarts(1)
@@ -1626,7 +1665,7 @@ struct RecordingServicePauseTests {
         let session = try #require(fixture.captures.unified.last)
         #expect(session.currentMicDeviceUID == nil)
         try fixture.sendUnified(Self.after, to: session)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
 
@@ -1655,7 +1694,7 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start(appProcessID: source.pid, micDeviceID: 2, preferredMic: "device-b")
         _ = await fixture.service.stop()
         fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(fixture.captures.updatedMicDeviceUIDs.isEmpty)
         #expect(fixture.captures.unified.count == 1)
     }
@@ -1671,7 +1710,7 @@ struct RecordingServicePauseTests {
         try fixture.sendUnified(Self.before, to: session)
 
         fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(fixture.captures.updatedMicDeviceUIDs == [nil])
         try fixture.sendUnifiedAppOnly(Self.after, to: session)
 
@@ -1679,7 +1718,7 @@ struct RecordingServicePauseTests {
         #expect(await fixture.service.isRecording())
         #expect(fixture.captures.unified.count == 1)
         await fixture.waitForAppFrames(1_920)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1))
         #expect(try samples(fixture.session(id).appAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
@@ -1693,7 +1732,7 @@ struct RecordingServicePauseTests {
 
         fixture.captures.failUpdates(1)
         fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(fixture.captures.updatedMicDeviceUIDs.isEmpty)
         #expect(fixture.captures.unified.last?.currentMicDeviceUID == "device-b")
         #expect(await fixture.service.isRecording())
@@ -1705,7 +1744,7 @@ struct RecordingServicePauseTests {
         let session = try #require(fixture.captures.unified.last)
         #expect(session.currentMicDeviceUID == nil)
         try fixture.sendUnified(Self.after, to: session)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         #expect(try samples(fixture.session(id).micAudioURL) == run(Self.before, 1) + run(Self.after, 1))
     }
 
@@ -1722,7 +1761,6 @@ struct RecordingServicePauseTests {
         original.handleStreamStoppedForTesting(StubFailure())
         try await Task.sleep(for: .milliseconds(50))
         #expect(await fixture.service.captureHealthSnapshot().streamFailureCount == 0)
-        #expect(await fixture.service.consumePendingError() == nil)
 
         try #require(fixture.captures.unified.last).handleStreamStoppedForTesting(StubFailure())
         await waitForStreamFailures(1, on: fixture.service)
@@ -1759,10 +1797,10 @@ struct RecordingServicePauseTests {
         }
         for _ in 0..<10 { try send(Self.before, rate: 48_000) }
         fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         for _ in 0..<10 { try send(Self.after, rate: 24_000) }
 
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         let written = try samples(fixture.session(id).micAudioURL)
         #expect(Array(written.prefix(9_600)) == run(Self.before, 10))
         let rest = written.dropFirst(9_600)
@@ -1791,7 +1829,7 @@ struct RecordingServicePauseTests {
         #expect(await eventually { await service.micCaptureTarget()?.firstBufferHostTime == firstAt })
 
         fixture.hardware.unplug("device-b")
-        await service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(await service.micCaptureTarget() == MicCaptureTarget(deviceUID: nil))
         let fallbackAt = fixture.time.host
         try send(Self.after)
@@ -1800,7 +1838,7 @@ struct RecordingServicePauseTests {
         })
 
         fixture.hardware.plug("device-b", id: 4)
-        await service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(await service.micCaptureTarget() == MicCaptureTarget(deviceUID: "device-b"))
         _ = await service.stop()
         #expect(await service.micCaptureTarget() == nil)
@@ -1858,7 +1896,7 @@ struct RecordingServicePauseTests {
         #expect(await eventually { await service.capturedMicrophone() == deviceB })
 
         fixture.captures.refuseUpdates(to: "device-c")
-        await service.retargetMic(desiredDeviceUID: "device-c")
+        await service.retargetMic(AudioInputDevice(id: 0, uid: "device-c", name: "device-c"))
 
         #expect(fixture.captures.updatedMicDeviceUIDs.isEmpty)
         #expect(await service.capturedMicrophone() == deviceB)
@@ -1914,13 +1952,13 @@ struct RecordingServicePauseTests {
         #expect(await eventually { await service.capturedMicrophone() == Self.capturingB })
 
         fixture.hardware.unplug("device-b")
-        await service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(await service.capturedMicrophone() == .switching)
         try send(Self.after)
         #expect(await eventually { await service.capturedMicrophone() == Self.capturingDefaultA })
 
         fixture.hardware.plug("device-b", id: 4)
-        await service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(await service.capturedMicrophone() == .switching)
         try send(Self.before)
         #expect(await eventually { await service.capturedMicrophone() == Self.capturingB })
@@ -1943,7 +1981,7 @@ struct RecordingServicePauseTests {
 
         await service.pause()
         fixture.hardware.unplug("device-b")
-        await service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(await service.capturedMicrophone() == Self.capturingB)
         try send(Self.paused)
         try await Task.sleep(for: .milliseconds(50))
@@ -1987,9 +2025,24 @@ struct RecordingServicePauseTests {
         _ = try await fixture.start()
         try fixture.sendMic(Self.before)
         await fixture.service.pause()
-        #expect(await fixture.service.isPaused())
+        let coordinator = CaptureCoordinator(
+            recordingService: fixture.service,
+            participant: StubRecordingParticipant(),
+            workspaceService: MockWorkspaceService(),
+            permissionService: MockPermissionService(),
+            menuBarSettings: MenuBarSettings(userDefaults: fixture.flags),
+            modelsReady: { true }
+        )
+        for _ in 0..<5_000 where coordinator.phase != .paused {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        #expect(coordinator.phase == .paused)
         let capture = CountingDictationCapture()
-        let dictation = DictationService(recordingService: fixture.service, captureSession: capture, insertText: { _ in .insertedDirectly })
+        let dictation = DictationService(
+            isRecording: { coordinator.phase.canPauseOrResume },
+            captureSession: capture,
+            insertText: { _ in .insertedDirectly }
+        )
 
         await dictation.start(deviceID: nil)
 
@@ -2070,7 +2123,7 @@ extension RecordingServicePauseTests {
         #expect(await eventually { fixture.ticker.isSleeping })
         fixture.ticker.tick()
         #expect(await eventually { recorder.snapshots.last?.elapsed == 17 })
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
 
         let saved = try fixture.session(id).duration
         #expect(abs(saved - 17) < 0.001)
@@ -2094,7 +2147,7 @@ extension RecordingServicePauseTests {
         fixture.time.advance(ms: 60_000)
         let time = fixture.time
         fixture.captures.setOnStop { time.advance(ms: 3_000) }
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
 
         let saved = try fixture.session(id).duration
         #expect(abs(saved - 10) < 0.001)
@@ -2198,10 +2251,11 @@ extension RecordingServicePauseTests {
         let service = fixture.service
         fixture.suspender.arm(.streamStop)
 
-        let first = Task { await service.stop() }
+        let first = Task { await service.stopReturningSession() }
         #expect(await fixture.suspender.waitUntilHolding())
-        let second = Task { await service.stop() }
-        #expect(await eventually { await service.stopRecordingCallCountForTesting() == 2 })
+        let second = Task { await service.stopReturningSession() }
+        // The second stop is held behind the first; nothing observable tells when it arrives.
+        try await Task.sleep(for: .milliseconds(50))
         fixture.suspender.release()
 
         #expect(await first.value == id)
@@ -2230,7 +2284,7 @@ extension RecordingServicePauseTests {
         let service = fixture.service
         fixture.suspender.arm(.streamStop)
 
-        let stop = Task { await service.stop() }
+        let stop = Task { await service.stopReturningSession() }
         #expect(await fixture.suspender.waitUntilHolding())
         try await Task.sleep(for: .milliseconds(50))
         #expect(recorder.endings.isEmpty)
@@ -2252,7 +2306,7 @@ extension RecordingServicePauseTests {
         let id = try await fixture.start()
         try fixture.sendMic(Self.before)
         for _ in 0..<5 { fixture.ticker.tick(); await Task.yield() }
-        #expect(await fixture.service.stop() == id)
+        #expect(await fixture.service.stopReturningSession() == id)
 
         // The idle snapshot is the last event sent.
         var received: [RecordingEvent] = []
@@ -2290,7 +2344,7 @@ extension RecordingServicePauseTests {
         #expect(await eventually { fixture.pauseWait.ticker.tick(); return await service.isPaused() })
         await pause.value
         fixture.time.advance(ms: 60_000)
-        let id = try #require(await service.stop())
+        let id = try #require(await service.stopReturningSession())
         #expect(abs(try fixture.session(id).duration - 1) < 0.001)
     }
 
@@ -2370,7 +2424,7 @@ extension RecordingServicePauseTests {
         let pause = Task { await service.pause() }
         #expect(await eventually { fixture.pauseWait.ticker.isSleeping })
 
-        let stopped = await service.stop()
+        let stopped = await service.stopReturningSession()
         await pause.value
 
         #expect(await service.isRecording() == false)
@@ -2492,7 +2546,7 @@ extension RecordingServicePauseTests {
 
         let resume = Task { try await service.resume() }
         #expect(await fixture.suspender.waitUntilHolding())
-        let stop = Task { await service.stop() }
+        let stop = Task { await service.stopReturningSession() }
         try await Task.sleep(for: .milliseconds(50))
         #expect(!recorder.phases.contains(.stopping))
         fixture.suspender.release()
@@ -2532,7 +2586,7 @@ extension RecordingServicePauseTests {
         #expect(fixture.captures.unified.count == 2)
         let replacement = try #require(fixture.captures.unified.last)
         try fixture.sendUnified(Self.after, to: replacement)
-        let id = try #require(await fixture.service.stop())
+        let id = try #require(await fixture.service.stopReturningSession())
         let session = try fixture.session(id)
         let expected = run(Self.before, 1) + run(Self.after, 1)
         #expect(try samples(session.micAudioURL) == expected)
@@ -2695,7 +2749,7 @@ extension RecordingServicePauseTests {
         try fixture.sendMic(Self.before)
         await fixture.healthTick()
         fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
 
         fixture.time.advance(ms: 1_100)
         await fixture.healthTick()
@@ -2829,7 +2883,7 @@ extension RecordingServicePauseTests {
         #expect(started.microphone == Self.capturedB)
         #expect(try fixture.session(started.sessionID).status == .recording)
         #expect(await eventually { recorder.phases.last == .recording })
-        #expect(await fixture.service.stop() == started.sessionID)
+        #expect(await fixture.service.stopReturningSession() == started.sessionID)
         let chunks = await fixture.chunks()
         #expect(chunks.filter { $0.pauseNumber == nil }.count == 2)
     }
@@ -2927,9 +2981,9 @@ extension RecordingServicePauseTests {
         #expect(started.microphone == nil)
         #expect(fixture.captures.unified.map(\.currentMicDeviceUID) == ["device-b", nil])
         fixture.hardware.unplug("device-b")
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         fixture.hardware.plug("device-b", id: 4)
-        await fixture.service.simulateHardwareChangeForTesting()
+        await fixture.hardware.change()
         #expect(fixture.captures.unified.last?.currentMicDeviceUID == "device-b")
         _ = await fixture.service.stop()
     }
@@ -2973,7 +3027,7 @@ extension RecordingServicePauseTests {
         }
 
         let service = fixture.service
-        let stopping = Task { await service.stop() }
+        let stopping = Task { await service.stopReturningSession() }
         if duringRestart { fixture.suspender.release() }
         let stopped = await stopping.value
         do {
@@ -3009,7 +3063,7 @@ extension RecordingServicePauseTests {
         await fixture.waitForMicFrames(960)
         fixture.checkTicker.tick()
         let id = try await next.value
-        #expect(await fixture.service.stop() == id)
+        #expect(await fixture.service.stopReturningSession() == id)
     }
 
     @Test
@@ -3059,5 +3113,116 @@ extension RecordingServicePauseTests {
 
         #expect(try fixture.session(first).audioSyncFlags == AudioSyncFlags(isTimelineMixdownEnabled: true, isCaptureHealthRecoveryEnabled: false))
         #expect(try fixture.session(second).audioSyncFlags == AudioSyncFlags(isTimelineMixdownEnabled: true, isCaptureHealthRecoveryEnabled: true))
+    }
+}
+
+// MARK: - Reached through the fakes
+
+/// States the removed test hooks used to set, reached by driving the fake capture and hardware.
+extension RecordingServicePauseTests {
+    @Test
+    func aStopOfARecordingWhoseSessionRowIsGoneFinishesTheLiveAudioAndNamesNoSession() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let id = try await fixture.start()
+        let context = ModelContext(fixture.container)
+        context.delete(try #require(try RecordingSession.fetch(id: id, in: context)))
+        try context.save()
+        let recorder = SnapshotRecorder(await fixture.service.events())
+
+        await fixture.service.stop()
+
+        #expect(await eventually { recorder.endings.count == 1 })
+        #expect(recorder.endings.first?.sessionID == nil)
+        var live = fixture.audio.stream.makeAsyncIterator()
+        while await live.next() != nil {}
+    }
+
+    @Test
+    func aRetargetWhileIdleDoesNothing() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.start(micDeviceID: 1, preferredMic: "device-a")
+        await fixture.service.stop()
+
+        await fixture.service.retargetMic(AudioInputDevice(id: 2, uid: "device-b", name: "device-b"))
+
+        #expect(fixture.captures.updatedMicDeviceUIDs.isEmpty)
+        #expect(fixture.captures.unified.count == 1)
+    }
+
+    @Test
+    func aHardwareChangeWhileOnThePreferredMicChangesNothing() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.start(micDeviceID: 1, preferredMic: "device-a")
+        try fixture.sendMic(Self.before)
+        #expect(fixture.hardware.isObserved)
+
+        await fixture.hardware.change()
+
+        #expect(fixture.captures.updatedMicDeviceUIDs.isEmpty)
+        #expect(fixture.captures.unified.count == 1)
+        await fixture.service.stop()
+        #expect(!fixture.hardware.isObserved)
+    }
+
+    @Test
+    func aHardwareChangeWhileThePreferredMicIsAbsentStaysOnTheMicCaptured() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        _ = try await fixture.start(micDeviceID: 1, preferredMic: "device-z")
+        try fixture.sendMic(Self.before)
+
+        await fixture.hardware.change()
+
+        #expect(fixture.captures.updatedMicDeviceUIDs.isEmpty)
+        #expect(fixture.captures.unified.last?.currentMicDeviceUID == "device-a")
+        await fixture.service.stop()
+    }
+
+    @Test
+    func writeFailuresDuringARecordingAreSavedAsItsMarker() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let id = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        await fixture.waitForMicFrames(960)
+        let session = try #require(fixture.captures.unified.last)
+        session.micHandler.streamer.close()
+        for _ in 0..<3 { try fixture.sendMic(Self.before) }
+        let deadline = Date().addingTimeInterval(5)
+        while session.micWriteFailureCount < 3, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        await fixture.service.stop()
+
+        let saved = try fixture.session(id)
+        #expect(saved.captureWriteFailureCount == 3)
+        #expect(saved.hadCaptureWriteFailures)
+        // A caveat, not a failure: the audio it captured is intact.
+        #expect(saved.status == .recorded)
+    }
+
+    @Test
+    func restartsDuringARecordingAreSavedAsItsInterruptionCountAndTheNextRecordingStartsClean() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let first = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        await fixture.waitForMicFrames(960)
+        #expect(await fixture.service.restartAudioCaptureInPlace())
+        #expect(await fixture.service.restartAudioCaptureInPlace())
+        await fixture.service.stop()
+
+        let second = try await fixture.start()
+        try fixture.sendMic(Self.before)
+        await fixture.waitForMicFrames(960)
+        await fixture.service.stop()
+
+        #expect(try fixture.session(first).captureInterruptionCount == 2)
+        #expect(try fixture.session(first).wasCaptureInterrupted)
+        #expect(try fixture.session(second).captureInterruptionCount == nil)
     }
 }

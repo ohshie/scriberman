@@ -141,14 +141,14 @@ struct ExtensionAPIPauseTests {
         let fixture = try await makeFixture()
         try await start(fixture)
         try #require(await fixture.send("POST", "/v1/recordings/pause").status == 200)
-        fixture.recordingService.resumeResult = false
+        fixture.recordingService.resumeError = RecordingResumeError.captureNotRestarted
 
         let response = await fixture.send("POST", "/v1/recordings/resume")
 
         #expect(response.status == 500)
         let error = try decode(ExtensionAPIErrorBody.self, response)
         #expect(error.code == "resume_failed")
-        #expect(error.message == NewSessionViewModel.resumeFailedMessage)
+        #expect(error.message == CaptureCoordinator.resumeFailedMessage)
         #expect(fixture.coordinator.phase == .paused)
         #expect(try await state(fixture) == "paused")
     }
@@ -158,9 +158,9 @@ struct ExtensionAPIPauseTests {
         let fixture = try await makeFixture()
         let started = try await start(fixture)
         try #require(await fixture.send("POST", "/v1/recordings/pause").status == 200)
-        fixture.recordingService.resumeResult = false
+        fixture.recordingService.resumeError = RecordingResumeError.captureNotRestarted
         try #require(await fixture.send("POST", "/v1/recordings/resume").status == 500)
-        fixture.recordingService.resumeResult = true
+        fixture.recordingService.resumeError = nil
 
         let response = await fixture.send("POST", "/v1/recordings/resume")
 
@@ -296,7 +296,7 @@ struct ExtensionAPIPauseTests {
     func aPauseThatDoesNotTakeIsRefusedAsNotRecording() async throws {
         let fixture = try await makeFixture()
         try await start(fixture)
-        fixture.recordingService.pauseResult = false
+        fixture.recordingService.pauseTakesEffect = false
 
         let response = await fixture.send("POST", "/v1/recordings/pause")
 

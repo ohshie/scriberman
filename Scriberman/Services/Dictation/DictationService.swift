@@ -76,7 +76,8 @@ final class DictationService {
 
     @ObservationIgnored private let captureSession: any DictationCapturing
     @ObservationIgnored private let insertText: @MainActor (String) -> InsertionOutcome
-    @ObservationIgnored private let recordingService: any RecordingServiceProtocol
+    /// True while a recording runs or is paused, which blocks dictation.
+    @ObservationIgnored private let isRecording: @MainActor () -> Bool
     @ObservationIgnored private let mode: @MainActor () -> DictationMode
     // Progressive typing needs Accessibility; without it insertion would copy each
     // committed word to the clipboard, so such presses run release-time instead.
@@ -107,7 +108,7 @@ final class DictationService {
 #endif
 
     init(
-        recordingService: any RecordingServiceProtocol,
+        isRecording: @escaping @MainActor () -> Bool = { false },
         captureSession: any DictationCapturing = DictationCaptureSession(),
         insertText: @escaping @MainActor (String) -> InsertionOutcome = { TextInjector().insert($0) },
         loadAsr: @escaping @Sendable (Workspace, AsrProcessor) async throws -> AsrManager = DictationService.loadWorkspaceAsr,
@@ -115,7 +116,7 @@ final class DictationService {
         mode: @escaping @MainActor () -> DictationMode = { .releaseTime },
         canTypeDuringHold: @escaping @MainActor () -> Bool = { TextInjector().isAccessibilityGranted }
     ) {
-        self.recordingService = recordingService
+        self.isRecording = isRecording
         self.captureSession = captureSession
         self.insertText = insertText
         self.loadAsr = loadAsr
@@ -228,7 +229,7 @@ final class DictationService {
     }
 
     private func performStart(deviceID: AudioDeviceID?) async {
-        guard await !recordingService.isRecording() else {
+        guard !isRecording() else {
             logger.info("Dictation blocked: recording is active")
             return
         }
