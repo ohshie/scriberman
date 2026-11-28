@@ -60,44 +60,12 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
         return (counts.mic, counts.app, writeFailureCounts.mic, writeFailureCounts.app)
     }
 
-    /// Snapshots returned by `captureHealthSnapshot()`. Deliberately separate state from
-    /// `frameCountQueue`: capture-health evaluation and start verification run concurrently on the
-    /// same recording, and sharing a pop-once queue would make each one consume the other's
-    /// fixtures.
-    var captureHealthSnapshotQueue: [CaptureHealthMonitor.Snapshot] = [
-        CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-    ]
-    private(set) var captureHealthSnapshotCallCount = 0
-
-    /// When set, answers `captureHealthSnapshot()` in place of the queue.
-    var captureHealthSnapshotProvider: (() -> CaptureHealthMonitor.Snapshot)?
-
-    func captureHealthSnapshot() async -> CaptureHealthMonitor.Snapshot {
-        captureHealthSnapshotCallCount += 1
-        if let captureHealthSnapshotProvider {
-            return captureHealthSnapshotProvider()
-        }
-        let fallback = CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        guard captureHealthSnapshotQueue.count > 1 else {
-            return captureHealthSnapshotQueue.first ?? fallback
-        }
-        return captureHealthSnapshotQueue.removeFirst()
-    }
-
     var restartAudioCaptureResult = true
     private(set) var restartAudioCaptureCallCount = 0
 
     func restartAudioCapture() async -> Bool {
         restartAudioCaptureCallCount += 1
         return restartAudioCaptureResult
-    }
-
-    var restartAudioCaptureInPlaceResult = true
-    private(set) var restartAudioCaptureInPlaceCallCount = 0
-
-    func restartAudioCaptureInPlace() async -> Bool {
-        restartAudioCaptureInPlaceCallCount += 1
-        return restartAudioCaptureInPlaceResult
     }
 
     /// When set, a start waits at this gate before it records the call.
@@ -258,19 +226,34 @@ final class MockRecordingService: RecordingServiceProtocol, @unchecked Sendable 
         )
     }
 
+    private var subscribers: [UUID: RecordingEventMailbox] = [:]
+    /// Subscriptions to `events()` still open.
+    @MainActor var subscriberCount: Int { subscribers.count }
+
     func events() async -> AsyncStream<RecordingEvent> {
-        let (stream, continuation) = AsyncStream.makeStream(of: RecordingEvent.self, bufferingPolicy: .bufferingNewest(1))
+        // Endings are never dropped, as on the real service.
+        let mailbox = RecordingEventMailbox()
+        let id = UUID()
         // On the main actor, where tests set the overrides.
         let task = Task { @MainActor [weak self] in
+            self?.subscribers[id] = mailbox
             while !Task.isCancelled {
                 guard let snapshot = self?.snapshot, let interval = self?.snapshotInterval else { break }
-                continuation.yield(.snapshot(snapshot))
+                mailbox.send(.snapshot(snapshot))
                 try? await Task.sleep(for: interval)
             }
-            continuation.finish()
+            mailbox.finish()
         }
-        continuation.onTermination = { _ in task.cancel() }
-        return stream
+        return mailbox.makeStream {
+            task.cancel()
+            Task { @MainActor [weak self] in self?.subscribers[id] = nil }
+        }
+    }
+
+    /// Sends `ending` to every subscriber, as the service does when a recording ends.
+    @MainActor
+    func sendEnding(_ ending: RecordingEnding) {
+        for mailbox in subscribers.values { mailbox.send(.ending(ending)) }
     }
 }
 
@@ -299,4 +282,13 @@ actor AsyncGate {
         held.forEach { $0.resume() }
         held = []
     }
+}
+
+extension RecordingService {
+    /// For tests that build a real service and do not check capture health: the health loop waits
+    /// until the recording ends, so it never restarts or stops capture on its own.
+    static let healthChecksNever: SnapshotSleep = { _ in try await Task.sleep(for: .seconds(86_400)) }
+    /// For tests that do not check the failure log. The real writer reads the unified log for
+    /// seconds.
+    static let failureLogDiscarded: FailureLogWriter = { _, _ in }
 }

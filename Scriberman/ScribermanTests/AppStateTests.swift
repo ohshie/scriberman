@@ -1121,7 +1121,9 @@ final class AppStateTests {
                 modelInstallService: ModelInstallService(workspaceService: workspaceService),
                 recordingService: RecordingService(
                     workspaceService: workspaceService,
-                    modelContainer: modelContainer
+                    modelContainer: modelContainer,
+                    captureHealthSleep: RecordingService.healthChecksNever,
+                    writeSessionFailureLog: RecordingService.failureLogDiscarded
                 ),
                 transcriptionService: transcriptionService,
                 retranscriptionService: retranscriptionService,

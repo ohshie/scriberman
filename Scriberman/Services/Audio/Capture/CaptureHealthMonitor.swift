@@ -187,6 +187,16 @@ struct CaptureHealthMonitor: Equatable {
         return restartOrFail(now: now, forMicStall: true)
     }
 
+    /// The stall rule: a measured source that has gone longer than the threshold without
+    /// advancing is stalled. The recording service's resume check uses it too.
+    func isStall(silentFor seconds: TimeInterval) -> Bool {
+        Self.isStall(silentFor: seconds, threshold: configuration.stallThreshold)
+    }
+
+    private static func isStall(silentFor seconds: TimeInterval, threshold: TimeInterval) -> Bool {
+        seconds > threshold
+    }
+
     /// Restarts the stall clocks without touching the restart budget. For a resume: no frames are
     /// written during a pause, so the time it lasted is not a stall.
     mutating func restartStallClocks(at now: Date) {
@@ -280,7 +290,7 @@ struct CaptureHealthMonitor: Equatable {
             guard lastCount != nil, let lastAdvancedAt else {
                 return false
             }
-            return now.timeIntervalSince(lastAdvancedAt) > threshold
+            return CaptureHealthMonitor.isStall(silentFor: now.timeIntervalSince(lastAdvancedAt), threshold: threshold)
         }
 
         /// Restarts the stall clock without treating it as an advance.

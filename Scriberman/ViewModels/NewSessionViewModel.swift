@@ -37,11 +37,6 @@ final class NewSessionViewModel {
         idlePromptPreferencesProvider?() ?? .default
     }
     private var idlePromptMachine = IdlePromptStateMachine()
-    private var captureHealthMonitor = CaptureHealthMonitor()
-    /// When capture health was last evaluated. The recording monitor ticks every 50 ms for the
-    /// level meters; sampling frame counts that often would mean twenty extra actor hops a second
-    /// for a check that only needs to be as fine-grained as the stall threshold.
-    private var lastCaptureHealthEvaluationAt: Date?
     private let userInputIdleProvider: any UserInputIdleProviding
     /// True when this session captures both mic and app audio (the only case the prompt applies to).
     private var isIdlePromptApplicable = false
@@ -306,9 +301,6 @@ final class NewSessionViewModel {
         dismissIdlePrompt()
         isIdlePromptApplicable = false
         idlePromptMachine = IdlePromptStateMachine()
-        captureHealthMonitor = CaptureHealthMonitor(configuration: captureHealthConfiguration)
-        lastCaptureHealthEvaluationAt = nil
-        lastCaptureHealthEffect = .none
     }
 
     /// Forgets the pause state of the recording that ended.
@@ -341,8 +333,6 @@ final class NewSessionViewModel {
         isPaused = await recordingService.isPaused()
         guard wasPaused, !isPaused else { return true }
         resumeFailureMessage = nil
-        // Nothing is written while paused, so the pause is not a stall. The restart budget stays.
-        captureHealthMonitor.restartStallClocks(at: captureHealthClock())
         return true
     }
 
@@ -580,9 +570,6 @@ final class NewSessionViewModel {
             // The idle prompt only applies to mic + app sessions.
             isIdlePromptApplicable = selectedAppProcessID != nil
             idlePromptMachine = IdlePromptStateMachine()
-            captureHealthMonitor = CaptureHealthMonitor(configuration: captureHealthConfiguration)
-            lastCaptureHealthEvaluationAt = nil
-            lastCaptureHealthEffect = .none
             isIdlePromptVisible = false
 
             // Scheduled here, immediately after capture started, and deliberately not after the
@@ -604,7 +591,7 @@ final class NewSessionViewModel {
                 connectLiveRecordingSession(liveRecordingSession, workspace: workspace, context: context)
             }
 
-            startRecordingMonitor(workspace: workspace, context: context)
+            startRecordingMonitor(context: context)
             guard let session else { return nil }
             return CaptureStart(
                 session: session,
@@ -706,9 +693,6 @@ final class NewSessionViewModel {
         dismissIdlePrompt()
         isIdlePromptApplicable = false
         idlePromptMachine = IdlePromptStateMachine()
-        captureHealthMonitor = CaptureHealthMonitor(configuration: captureHealthConfiguration)
-        lastCaptureHealthEvaluationAt = nil
-        lastCaptureHealthEffect = .none
         
         var fetchedSession: RecordingSession?
         if let sessionID = sessionID {
@@ -950,9 +934,6 @@ final class NewSessionViewModel {
         dismissIdlePrompt()
         isIdlePromptApplicable = false
         idlePromptMachine = IdlePromptStateMachine()
-        captureHealthMonitor = CaptureHealthMonitor(configuration: captureHealthConfiguration)
-        lastCaptureHealthEvaluationAt = nil
-        lastCaptureHealthEffect = .none
 
         // Mark the session failed rather than deleting it: this reuses the status vocabulary the
         // jobs pipeline already uses for failures, and leaves the row to point at its log.
@@ -976,7 +957,7 @@ final class NewSessionViewModel {
         onRecordingStartFailurePresentationChanged?(false)
     }
 
-    private func startRecordingMonitor(workspace: Workspace, context: ModelContext) {
+    private func startRecordingMonitor(context: ModelContext) {
         recordingMonitorTask?.cancel()
         monitoredCapturedMicrophone = nil
         monitoredHasCapturedMicrophone = false
@@ -984,15 +965,21 @@ final class NewSessionViewModel {
             guard let events = await self?.recordingService.events() else { return }
             for await event in events {
                 guard let self, !Task.isCancelled else { return }
-                guard case .snapshot(let snapshot) = event else { continue }
-                guard await apply(snapshot, workspace: workspace, context: context) else { return }
+                switch event {
+                case .snapshot(let snapshot):
+                    guard await apply(snapshot) else { return }
+                case .ending(let ending):
+                    if case .failed = ending.reason {
+                        await presentCaptureLoss(ending, context: context)
+                    }
+                }
             }
         }
     }
 
     /// Shows one snapshot and runs the checks that follow the recording. False once the recording
     /// is idle, which ends the monitor.
-    private func apply(_ snapshot: RecordingSnapshot, workspace: Workspace, context: ModelContext) async -> Bool {
+    private func apply(_ snapshot: RecordingSnapshot) async -> Bool {
         guard snapshot.phase != .idle else {
             // `state = .idle` used to sit inside the `if let pendingError`, and
             // `pendingError` was never assigned, so it was unreachable: capture ending
@@ -1021,166 +1008,26 @@ final class NewSessionViewModel {
         }
 
         await evaluateIdlePrompt(snapshot)
-        // Nothing is written while paused, so health is not judged then.
-        if !isPaused {
-            await evaluateCaptureHealth(workspace: workspace, context: context)
-        }
         return true
     }
 
     /// Supplies the recording start time. Overridable so tests can move time without waiting real
-    /// seconds. Idle prompt and snooze timing read `Date()` themselves; capture health reads
-    /// `captureHealthClock`.
+    /// seconds. Idle prompt and snooze timing read `Date()` themselves.
     var clock: @MainActor () -> Date = { Date() }
-
-    // MARK: - Capture health
-
-    /// How this view model configures `CaptureHealthMonitor`. Overridable so tests can exercise
-    /// detection without waiting real seconds, mirroring `startVerificationDelay`.
-    var captureHealthConfiguration: CaptureHealthMonitor.Configuration = .default
-
-    /// How often capture health is evaluated. The recording monitor's own tick is 50 ms, which is
-    /// what the level meters need and far finer than a stall threshold measured in seconds.
-    var captureHealthEvaluationInterval: TimeInterval = 1
-
-    /// The time capture health is judged by, including the stall clocks a resume restarts.
-    /// Overridable so tests do not depend on how fast the main actor runs them.
-    var captureHealthClock: @MainActor () -> Date = { Date() }
-
-    /// The effect the monitor produced on its most recent evaluation. Observed by tests; while
-    /// detection is observation-only this is also the only record of what it decided.
-    private(set) var lastCaptureHealthEffect: CaptureHealthMonitor.Effect = .none
-
-    /// Whether this recording's capture has been restarted at least once.
-    var wasCaptureInterrupted: Bool { captureHealthMonitor.wasInterrupted }
 
     private let audioSyncConfig: AudioSyncConfig
 
-    /// The flag values the current recording started with. Whether a detected capture death is
-    /// acted on, or only observed and logged, comes from here.
-    private var activeAudioSyncFlags: AudioSyncFlags?
+    // MARK: - Capture loss
 
-    /// Set while a restart is in flight, so the 50 ms monitor loop cannot start a second one on top
-    /// of it. Mirrors `RecordingService.isRecoveringMicCapture`.
-    private var isRecoveringCapture = false
-
-    /// Evaluates capture health at most once per `captureHealthEvaluationInterval`, and applies the
-    /// resulting effect.
-    private func evaluateCaptureHealth(workspace: Workspace, context: ModelContext) async {
-        let now = captureHealthClock()
-        if let last = lastCaptureHealthEvaluationAt,
-           now.timeIntervalSince(last) < captureHealthEvaluationInterval {
-            return
-        }
-        lastCaptureHealthEvaluationAt = now
-
-        guard !isRecoveringCapture else { return }
-
-        let snapshot = await recordingService.captureHealthSnapshot()
-        // A pause that began while the snapshot was taken.
-        guard !isPaused else { return }
-        guard let sessionID = activeRecordingSessionID else {
-            _ = captureHealthMonitor.update(now: now, snapshot: snapshot, isRecording: false)
-            lastCaptureHealthEffect = .none
-            return
-        }
-        let effect = captureHealthMonitor.update(now: now, snapshot: snapshot, isRecording: true)
-        lastCaptureHealthEffect = effect
-        logCaptureHealthGraceEvent(snapshot: snapshot)
-
-        guard effect != .none else { return }
-        let mic = snapshot.micFrames.map(String.init) ?? "unavailable"
-        let app = snapshot.appFrames.map(String.init) ?? "not captured"
-        let failures = snapshot.streamFailureCount
-        let restarts = captureHealthMonitor.restartsIssued
-
-        guard activeAudioSyncFlags?.isCaptureHealthRecoveryEnabled == true else {
-            let action = effect == .restart ? "restart capture" : "stop the recording"
-            logger.warning(
-                "Capture health would \(action, privacy: .public) (recovery disabled). micFrames=\(mic, privacy: .public) appFrames=\(app, privacy: .public) streamFailures=\(failures, privacy: .public) restartsIssued=\(restarts, privacy: .public)"
-            )
-            return
-        }
-
-        switch effect {
-        case .none:
-            return
-        case .restart:
-            logger.warning(
-                "Capture health restarting capture. micFrames=\(mic, privacy: .public) appFrames=\(app, privacy: .public) streamFailures=\(failures, privacy: .public) restartsIssued=\(restarts, privacy: .public)"
-            )
-            isRecoveringCapture = true
-            let didRestart = await recordingService.restartAudioCaptureInPlace()
-            isRecoveringCapture = false
-            if !didRestart {
-                // The monitor's budget still governs: a restart that would not start is simply not
-                // a recovery, and the next evaluation counts it against the consecutive limit.
-                logger.error("Capture restart did not take. Captured audio is retained.")
-            }
-        case .fail:
-            logger.error(
-                "Capture health stopping the recording; restarts exhausted. micFrames=\(mic, privacy: .public) appFrames=\(app, privacy: .public) streamFailures=\(failures, privacy: .public) restartsIssued=\(restarts, privacy: .public)"
-            )
-            await failRecordingAfterCaptureLoss(
-                sessionID: sessionID,
-                workspace: workspace,
-                context: context,
-                snapshot: snapshot
-            )
-        }
-    }
-
-    private func logCaptureHealthGraceEvent(snapshot: CaptureHealthMonitor.Snapshot) {
-        guard let event = captureHealthMonitor.lastGraceEvent else { return }
-        let mic = snapshot.micFrames.map(String.init) ?? "unavailable"
-        let transition = snapshot.lastMicTransition.map { String($0.number) } ?? "none"
-        switch event {
-        case .started:
-            logger.notice(
-                "Capture health grace period started: mic stalled after a mic transition. transition=\(transition, privacy: .public) seconds=\(CaptureHealthMonitor.gracePeriod, privacy: .public) micFrames=\(mic, privacy: .public)"
-            )
-        case .recovered:
-            logger.notice(
-                "Capture health grace period outcome: recovered, mic buffers arrived. transition=\(transition, privacy: .public) micFrames=\(mic, privacy: .public)"
-            )
-        case .expired:
-            logger.warning(
-                "Capture health grace period outcome: expired without mic buffers; handling as dead capture. transition=\(transition, privacy: .public) micFrames=\(mic, privacy: .public)"
-            )
-        }
-    }
-
-    /// Ends a recording whose capture could not be recovered.
+    /// Ends a recording the service stopped because capture could not be recovered, and shows it
+    /// the way a failed start is shown.
     ///
-    /// Unlike a failed *start*, this recording captured audio, so it is finalized through the normal
-    /// stop path rather than discarded: `stopRecording` closes the writers, writes the timing
-    /// sidecars, and runs mixdown over everything that was captured on both sides of the outage.
-    private func failRecordingAfterCaptureLoss(
-        sessionID: UUID,
-        workspace: Workspace,
-        context: ModelContext,
-        snapshot: CaptureHealthMonitor.Snapshot
-    ) async {
+    /// Unlike a failed start, the recording captured audio: the service saved it and scheduled its
+    /// finalization, and the stop here saves the live transcript.
+    private func presentCaptureLoss(_ ending: RecordingEnding, context: ModelContext) async {
         startVerificationTask?.cancel()
         startVerificationTask = nil
-
-        let startedAt = recordingStartedAt ?? Date()
-        let lastError = await recordingService.consumePendingError()
-        writeSessionFailureLog(
-            SessionFailureLogWriter.Failure(
-                kind: .restartsExhausted,
-                sessionID: sessionID,
-                startedAt: startedAt,
-                micFrames: snapshot.micFrames,
-                appFrames: snapshot.appFrames,
-                micWriteFailures: snapshot.micWriteFailures,
-                appWriteFailures: snapshot.appWriteFailures,
-                restartAttempted: captureHealthMonitor.restartsIssued > 0,
-                lastError: lastError?.diagnosticDetail ?? lastError?.localizedDescription
-            ),
-            workspace
-        )
-
+        let sessionID = activeRecordingSessionID ?? ending.sessionID
         _ = await stopRecording(context: context)
         didFailToStartRecording = true
         failedStartSessionID = sessionID
@@ -1278,7 +1125,6 @@ final class NewSessionViewModel {
                 liveAudioClock: liveSession.clock,
                 audioSyncFlags: audioSyncFlags
             )
-            activeAudioSyncFlags = audioSyncFlags
             liveRecordingSession = liveSession
             return id
         } catch {
