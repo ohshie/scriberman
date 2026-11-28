@@ -405,11 +405,6 @@ actor RecordingService: RecordingServiceProtocol {
         return max(levels.mic, levels.app)
     }
 
-    func activityTimestamps() async -> (mic: Date?, app: Date?) {
-        let activity = currentActivity()
-        return (activity.mic, activity.app)
-    }
-
     private func currentActivity() -> RecordingActivity {
         RecordingActivity(
             mic: unifiedCaptureSession?.micLastActivityAt,
@@ -1802,10 +1797,6 @@ actor RecordingService: RecordingServiceProtocol {
     private func takePendingError() -> RecordingError? {
         defer { pendingError = nil }
         return pendingError
-    }
-
-    func isScreenCaptureActive() async -> Bool {
-        screenCaptureSession != nil
     }
 
     func retargetMic(_ device: AudioInputDevice?) async {
