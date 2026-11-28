@@ -60,12 +60,8 @@ struct CaptureCoordinatorTests {
             screenCaptureService: screenCaptureService,
             permissionService: permissionService,
             userDefaults: userDefaults,
-            liveTranscriptionService: transcriber,
-            audioSyncConfig: AudioSyncConfig(store: userDefaults)
+            liveTranscriptionService: transcriber
         )
-        // The real writer reads the process's unified log on the main actor (about 3 s per call in a
-        // full test run), which stalls every main-actor test running alongside.
-        viewModel.writeSessionFailureLog = { _, _ in }
         let menuBarSettings = MenuBarSettings(userDefaults: userDefaults)
         viewModel.menuBarSettings = menuBarSettings
         let readiness = ReadinessState()
@@ -298,7 +294,7 @@ struct CaptureCoordinatorTests {
         let app = CapturedApp(bundleID: "com.example.call", name: "Call", pid: 40, icon: nil)
         fixture.audioDeviceService.availableDevices = [mic]
         fixture.appAudioService.runningApps = [app]
-        fixture.recordingService.startThrowSequence = [.failedToStart("tap")]
+        fixture.recordingService.startFallsBackToMicOnly = true
 
         let started = try await fixture.coordinator.start(
             CaptureChoice(title: "API", microphone: mic, app: app),
@@ -307,7 +303,7 @@ struct CaptureCoordinatorTests {
         ).get()
 
         #expect(started.capture == CaptureSources(microphoneUID: "mic-usb", appBundleID: nil, displayID: nil))
-        #expect(fixture.recordingService.startCalls.last?.appProcessID == nil)
+        #expect(fixture.recordingService.startCalls.map(\.appProcessID) == [40])
     }
 
     @Test
@@ -316,7 +312,7 @@ struct CaptureCoordinatorTests {
         defer { fixture.cleanup() }
         let mic = AudioInputDevice(id: 5, uid: "mic-gone", name: "Gone Mic")
         fixture.audioDeviceService.availableDevices = [mic]
-        fixture.recordingService.startThrowSequence = [.failedToStart("device")]
+        fixture.recordingService.startFallsBackToDefaultMic = true
 
         let started = try await fixture.coordinator.start(
             CaptureChoice(title: "API", microphone: mic),

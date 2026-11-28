@@ -64,12 +64,8 @@ struct ExtensionAPIRecordingTests {
                 screenCaptureService: screenCaptureService,
                 permissionService: permissionService,
                 userDefaults: userDefaults,
-                liveTranscriptionService: transcriber,
-                audioSyncConfig: AudioSyncConfig(store: userDefaults)
+                liveTranscriptionService: transcriber
             )
-            // The real writer reads the process's unified log on the main actor (about 3 s per call in a
-            // full test run), which stalls every main-actor test running alongside.
-            viewModel.writeSessionFailureLog = { _, _ in }
             menuBarSettings = MenuBarSettings(userDefaults: userDefaults)
             viewModel.menuBarSettings = menuBarSettings
             let readiness = Readiness()
@@ -422,7 +418,7 @@ struct ExtensionAPIRecordingTests {
         try await fixture.pair()
         fixture.audioDeviceService.availableDevices = [AudioInputDevice(id: 4, uid: "mic-usb", name: "USB Mic")]
         fixture.appAudioService.runningApps = [CapturedApp(bundleID: "com.example.call", name: "Call", pid: 40, icon: nil)]
-        fixture.recordingService.startThrowSequence = [.failedToStart("tap")]
+        fixture.recordingService.startFallsBackToMicOnly = true
 
         let response = await fixture.send(
             "POST", "/v1/recordings",

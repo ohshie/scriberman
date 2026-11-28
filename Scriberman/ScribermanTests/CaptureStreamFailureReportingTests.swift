@@ -199,7 +199,8 @@ struct CaptureStreamFailureReportingTests {
             workspaceService: MockWorkspaceService(),
             modelContainer: container,
             captureHealthSleep: RecordingService.healthChecksNever,
-            writeSessionFailureLog: RecordingService.failureLogDiscarded
+            writeSessionFailureLog: RecordingService.failureLogDiscarded,
+            startCheck: RecordingService.startCheckPassesAtOnce
         )
     }
 

@@ -19,21 +19,12 @@ protocol RecordingServiceProtocol: Sendable {
     /// not write through the shared file streamer; `app` is `nil` when app audio is not captured.
     func captureFrameCounts() async -> (mic: Int64?, app: Int64?, micWriteFailures: Int, appWriteFailures: Int)
 
-    /// Restarts audio capture with the same configuration and files, keeping the session. Returns
-    /// whether capture started again. Only safe before anything has been written.
-    func restartAudioCapture() async -> Bool
-    func startRecording(
-        in workspace: Workspace,
-        micDeviceID: AudioDeviceID?,
-        preferredMicDeviceUID: String?,
-        captureDisplayID: CGDirectDisplayID?,
-        capturedAppName: String?,
-        appProcessID: pid_t?,
-        title: String?,
-        liveAudioContinuation: AsyncStream<LiveAudioChunk>.Continuation?,
-        liveAudioClock: LiveCaptureClock?,
-        audioSyncFlags: AudioSyncFlags
-    ) async throws -> UUID
+    /// Starts a recording of `request` and returns once the start check passed, with the phase
+    /// `starting` meanwhile. A failed app capture falls back to the microphone alone, then a failed
+    /// chosen microphone to the system default. Throws the last attempt's error when every attempt
+    /// fails, and `RecordingStartCheckFailure` when nothing was written before and after one
+    /// restart. A stop during the start cancels it: it throws `CancellationError`.
+    func start(_ request: RecordingRequest) async throws -> RecordingStart
     /// Stops the recording, paused or not, and returns its saved session. A stop during a stop
     /// joins it. Nil when nothing was recording or the session could not be saved.
     @discardableResult
@@ -50,9 +41,6 @@ protocol RecordingServiceProtocol: Sendable {
     /// audio, and does nothing unless the recording is paused. Throws when capture could not be
     /// restarted; the recording then stays paused.
     func resume() async throws
-    /// The start check passed on app audio while the microphone had written nothing, so a pause
-    /// need not wait for microphone audio.
-    func noteStartCheckPassedOnAppAudioAlone() async
     /// True while a recording is paused. `isRecording()` stays true.
     func isPaused() async -> Bool
     /// The microphone the recording is capturing. Nil when no recording runs.
@@ -61,6 +49,50 @@ protocol RecordingServiceProtocol: Sendable {
     /// phase is not idle, and one at once on every phase change. Each ending is sent after its
     /// session is saved and its finalization scheduled, before the idle snapshot.
     func events() async -> AsyncStream<RecordingEvent>
+}
+
+/// What a caller asks the Recording service to capture.
+struct RecordingRequest: Sendable {
+    /// An app to capture, resolved by the caller to its running process.
+    struct App: Equatable, Sendable {
+        var name: String
+        var processID: pid_t
+    }
+
+    var workspace: Workspace
+    /// Nil gives the session the default title.
+    var title: String?
+    /// Nil records from the system default microphone.
+    var microphone: AudioInputDevice?
+    /// The microphone the recording prefers, kept while it is absent so capture moves to it when
+    /// it returns.
+    var preferredMicrophoneUID: String?
+    /// Nil records no app audio.
+    var app: App?
+    /// Nil records no screen.
+    var displayID: CGDirectDisplayID?
+}
+
+/// A recording that started and passed its start check.
+struct RecordingStart: Sendable {
+    let sessionID: UUID
+    /// When capture started, by the service's clock.
+    let startedAt: Date
+    /// False when the requested app could not be captured and the recording fell back to the
+    /// microphone alone, or when no app was requested.
+    let isAppCaptured: Bool
+    /// False when no display was requested or screen capture did not start.
+    let isScreenCaptured: Bool
+    /// The microphone recorded. Nil when the system default is recorded.
+    let microphone: AudioInputDevice?
+    /// The live audio stream of this recording and its clock.
+    let live: LiveRecordingSession
+}
+
+/// The start check found nothing written, before and after one capture restart. The session is
+/// kept, marked failed, and its failure log written.
+struct RecordingStartCheckFailure: Error, Equatable {
+    let sessionID: UUID
 }
 
 /// Where a live recording is in its life. A paused recording is `.paused`, not `.recording`.
