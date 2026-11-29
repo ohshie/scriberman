@@ -44,16 +44,119 @@ struct MainWindowLifecycleTests {
         #expect(window.isVisible)
         #expect(window.delegate === delegate)
         #expect(window.tabbingMode == .disallowed)
-        #expect(openCount == 1)
+        #expect(openCount == 0)
 
         delegate.showMainWindow()
         #expect(window.isVisible)
-        #expect(openCount == 1)
+        #expect(openCount == 0)
 
         window.orderOut(nil)
         #expect(!delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false))
         #expect(window.isVisible)
-        #expect(openCount == 2)
+        #expect(openCount == 0)
+    }
+
+    // AppKit did not miniaturize the test-created windows in the test host.
+    // Model that state while keeping the delegate's presentation path real.
+    private final class MinimizedWindow: NSWindow {
+        private var minimized = true
+        override var isMiniaturized: Bool { minimized }
+
+        override func deminiaturize(_ sender: Any?) {
+            minimized = false
+        }
+    }
+
+    @Test
+    func reopeningRestoresTheMinimizedWindowWithoutOpeningTheScene() {
+        let delegate = AppDelegate()
+        let window = MinimizedWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        delegate.registerMainWindow(window)
+        defer { window.orderOut(nil) }
+        var openCount = 0
+        delegate.openMainWindow = { openCount += 1 }
+
+        delegate.showMainWindow()
+
+        #expect(!window.isMiniaturized)
+        #expect(window.isVisible)
+        #expect(openCount == 0)
+    }
+
+    @Test
+    func closingTheMainWindowRequestsItsSceneEvenWhileTheClosedWindowIsRetained() {
+        let delegate = AppDelegate()
+        let closedWindow = makeWindow()
+        closedWindow.isReleasedWhenClosed = false
+        delegate.registerMainWindow(closedWindow)
+        closedWindow.makeKeyAndOrderFront(nil)
+        closedWindow.close()
+        let replacement = makeWindow()
+        defer { replacement.orderOut(nil) }
+        var openCount = 0
+        delegate.openMainWindow = { [weak delegate] in
+            openCount += 1
+            delegate?.registerMainWindow(replacement)
+        }
+
+        delegate.showMainWindow()
+        delegate.showMainWindow()
+
+        #expect(!closedWindow.isVisible)
+        #expect(replacement.isVisible)
+        #expect(replacement.delegate === delegate)
+        #expect(replacement.tabbingMode == .disallowed)
+        #expect(openCount == 1)
+    }
+
+    @Test
+    func closingAnotherWindowDoesNotForgetTheMainWindow() {
+        let delegate = AppDelegate()
+        let window = makeWindow()
+        delegate.registerMainWindow(window)
+        window.makeKeyAndOrderFront(nil)
+        let other = makeWindow()
+        other.isReleasedWhenClosed = false
+        other.delegate = delegate
+        other.close()
+        defer { window.orderOut(nil) }
+        var openCount = 0
+        delegate.openMainWindow = { openCount += 1 }
+
+        delegate.showMainWindow()
+
+        #expect(window.isVisible)
+        #expect(openCount == 0)
+    }
+
+    @Test
+    func theSwiftUIMainSceneReusesItsHiddenWindowForRepeatedOpenRequests() async throws {
+        // The scene registers its NSWindow after the app host finishes launching.
+        for _ in 0..<100 {
+            if NSApp.windows.contains(where: { $0.delegate is AppDelegate }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let window = try #require(NSApp.windows.first(where: { $0.delegate is AppDelegate }))
+        let delegate = try #require(window.delegate as? AppDelegate)
+        let wasVisible = window.isVisible
+        defer { if !wasVisible { window.orderOut(nil) } }
+
+        window.orderOut(nil)
+        delegate.showMainWindow()
+        delegate.showMainWindow()
+        #expect(!delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: true))
+        // Let any requested SwiftUI scene work reach the window server.
+        try await Task.sleep(for: .milliseconds(100))
+
+        let mainWindows = NSApp.windows.filter { $0.delegate === delegate }
+        #expect(mainWindows.count == 1)
+        #expect(mainWindows.first === window)
+        #expect(window.isVisible)
     }
 }
 
