@@ -126,7 +126,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let changed = NSApp.setActivationPolicy(.regular)
         NSApp.unhide(nil)
         NSApp.activate()
-        if mainWindow?.isVisible != true {
+        // A hidden or minimized window still exists. Request the scene only
+        // when no main window is registered.
+        if mainWindow == nil {
             openMainWindow?()
         }
         guard let window = resolveMainWindow() else {
@@ -181,6 +183,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.tabbingMode = .disallowed
         window.delegate = self
         mainWindow = window
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === mainWindow else {
+            return
+        }
+        mainWindow = nil
     }
 
     private func resolveMainWindow() -> NSWindow? {
