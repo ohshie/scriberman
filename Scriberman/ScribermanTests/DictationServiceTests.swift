@@ -9,11 +9,11 @@ import Testing
 struct DictationServiceTests {
     private func makeService(
         capture: MockDictationCapture,
-        recording: MockRecordingService = MockRecordingService(),
+        isRecording: Bool = false,
         insertText: @escaping @MainActor (String) -> InsertionOutcome = { _ in .insertedDirectly }
     ) -> DictationService {
         DictationService(
-            recordingService: recording,
+            isRecording: { isRecording },
             captureSession: capture,
             insertText: insertText
         )
@@ -153,9 +153,7 @@ struct DictationServiceTests {
     @Test
     func dictationBlockedWhileRecordingIsActive() async {
         let capture = MockDictationCapture()
-        let recording = MockRecordingService()
-        recording.isRecordingOverride = true
-        let service = makeService(capture: capture, recording: recording)
+        let service = makeService(capture: capture, isRecording: true)
 
         await service.start(deviceID: nil)
 
@@ -286,7 +284,7 @@ struct DictationConversionFailureTests {
     func failedConverterReportsCaptureFailureAndInsertsNothing() async {
         let capture = FailingConversionCapture()
         let inserted = InsertedTextRecorder()
-        let service = DictationService(recordingService: MockRecordingService(), captureSession: capture) { text in
+        let service = DictationService(captureSession: capture) { text in
             inserted.record(text)
             return .insertedDirectly
         }
@@ -326,7 +324,6 @@ struct DictationPrewarmTests {
     func pressDuringPrewarmWaitsForThatLoad() async throws {
         let loads = AsrLoadProbe()
         let service = DictationService(
-            recordingService: MockRecordingService(),
             captureSession: MockDictationCapture(),
             loadAsr: loads.load
         )
@@ -352,7 +349,6 @@ struct DictationPrewarmTests {
     func concurrentPrewarmsShareOneLoad() async {
         let loads = AsrLoadProbe()
         let service = DictationService(
-            recordingService: MockRecordingService(),
             captureSession: MockDictationCapture(),
             loadAsr: loads.load
         )
@@ -375,7 +371,7 @@ struct DictationPrewarmTests {
         loads.release()
         let capture = MockDictationCapture()
         await capture.setSamplesOnStop([[Float](repeating: 0.05, count: 8_000)])
-        let service = DictationService(recordingService: MockRecordingService(), captureSession: capture, loadAsr: loads.load)
+        let service = DictationService(captureSession: capture, loadAsr: loads.load)
         await service.prewarm(workspace: workspace)
         let other = Workspace(rootURL: workspace.rootURL.appendingPathComponent("other"))
         service.prepare(for: other)
@@ -391,7 +387,7 @@ struct DictationPrewarmTests {
         let loads = AsrLoadProbe()
         let capture = MockDictationCapture()
         await capture.setSamplesOnStop([[Float](repeating: 0.05, count: 8_000)])
-        let service = DictationService(recordingService: MockRecordingService(), captureSession: capture, loadAsr: loads.load)
+        let service = DictationService(captureSession: capture, loadAsr: loads.load)
         let oldLoad = Task { await service.prewarm(workspace: workspace) }
         #expect(await loads.waitForLoads(1))
         service.prepare(for: Workspace(rootURL: workspace.rootURL.appendingPathComponent("other")))
@@ -409,7 +405,6 @@ struct DictationPrewarmTests {
         loads.release()
         let processor = ProcessorBox(.gpu)
         let service = DictationService(
-            recordingService: MockRecordingService(),
             captureSession: MockDictationCapture(),
             loadAsr: loads.load,
             processor: { processor.value }
@@ -432,7 +427,6 @@ struct DictationPrewarmTests {
         let processor = ProcessorBox(.gpu)
         let capture = MockDictationCapture()
         let service = DictationService(
-            recordingService: MockRecordingService(),
             captureSession: capture,
             loadAsr: loads.load,
             processor: { processor.value }
@@ -467,7 +461,6 @@ struct DictationPrewarmTests {
         let loads = AsrLoadProbe(failures: 1)
         loads.release()
         let service = DictationService(
-            recordingService: MockRecordingService(),
             captureSession: MockDictationCapture(),
             loadAsr: loads.load
         )
@@ -596,7 +589,6 @@ struct ProgressiveDictationServiceTests {
         insertText: @escaping @MainActor (String) -> InsertionOutcome
     ) -> DictationService {
         DictationService(
-            recordingService: MockRecordingService(),
             captureSession: capture,
             insertText: insertText,
             mode: { mode.mode },
@@ -802,7 +794,6 @@ struct ProgressiveDictationServiceTests {
     func conversionFailureEndsThePressWithoutInserting() async {
         let inserted = InsertedTextRecorder()
         let service = DictationService(
-            recordingService: MockRecordingService(),
             captureSession: FailingConversionCapture(),
             insertText: { text in
                 inserted.record(text)

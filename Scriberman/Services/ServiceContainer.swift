@@ -18,7 +18,7 @@ struct MainServiceContainer {
 struct BackgroundServiceContainer: Sendable {
     let workspaceService: WorkspaceService
     let modelInstallService: ModelInstallService
-    let recordingService: RecordingService
+    let recordingService: any RecordingServiceProtocol
     let transcriptionService: TranscriptionService
     let retranscriptionService: RetranscriptionService
     let audioImportService: AudioImportService

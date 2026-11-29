@@ -61,7 +61,7 @@ struct NewSessionPanelView: View {
             innerShape: .circle,
             tint: .accentColor,
             caption: "Record",
-            isEnabled: viewModel.canRecord
+            isEnabled: viewModel.canRecord && !coordinator.hasRecording
         ) {
             Task {
                 let result = await coordinator.start(

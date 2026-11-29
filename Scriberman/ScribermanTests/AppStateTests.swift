@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Observation
 import SwiftData
 import Testing
 @testable import Scriberman
@@ -326,6 +327,29 @@ final class AppStateTests {
     }
 
     @Test
+    func wakePreservesTheRecordingAndItsCaptureMessage() async {
+        let appState = makeAppState(services: makeServiceContainer(permissionService: MockPermissionService()))
+        await setRecordingPhase(.recording, in: appState)
+        appState.newSessionViewModel.errorMessage = "Application audio capture failed. Recording microphone only."
+        let delegate = AppDelegate()
+        delegate.appState = appState
+        delegate.modelContext = modelContainer.mainContext
+        // Hold a pre-sleep stop task as a barrier for the asynchronous wake handler.
+        // Capture loss itself is exercised with the real service in the pause suite.
+        delegate.stopRecordingForLifecycleHandler = {}
+        delegate.handleWillSleep()
+        #expect(delegate.lifecycleStopTask != nil)
+
+        delegate.handleDidWake()
+
+        await assertEventuallyTrue("Expected wake to settle the pre-sleep task") {
+            delegate.lifecycleStopTask == nil
+        }
+        #expect(appState.captureCoordinator.phase == .recording)
+        #expect(appState.newSessionViewModel.errorMessage == "Application audio capture failed. Recording microphone only.")
+    }
+
+    @Test
     func testWakeCleanupWaitsForInFlightPreSleepStop() async {
         let delegate = AppDelegate()
         delegate.modelContext = modelContainer.mainContext
@@ -396,7 +420,7 @@ final class AppStateTests {
     }
 
     @Test
-    func testDiscardPendingSessionClearsPendingAndPreservesRecordingState() {
+    func testDiscardPendingSessionClearsPendingAndPreservesRecordingState() async {
         let permissionService = MockPermissionService()
         let services = makeServiceContainer(permissionService: permissionService)
         let appState = makeAppState(services: services)
@@ -409,31 +433,25 @@ final class AppStateTests {
         )
 
         appState.selectPendingSession()
-        appState.newSessionViewModel.state = .recording
+        await setRecordingPhase(.recording, in: appState)
         appState.discardPendingSession()
 
         #expect(appState.pendingSession == nil)
-        guard case .recording = appState.newSessionViewModel.state else {
-            Issue.record("Expected recording state to be preserved while an active recording is in progress")
-            return
-        }
+        #expect(appState.captureCoordinator.hasRecording)
     }
 
     @Test
-    func testDiscardPendingSessionResetsNewSessionStateWhenIdle() {
+    func testDiscardPendingSessionResetsNewSessionStateWhenIdle() async {
         let permissionService = MockPermissionService()
         let services = makeServiceContainer(permissionService: permissionService)
         let appState = makeAppState(services: services)
 
         appState.selectPendingSession()
-        appState.newSessionViewModel.state = .idle
+        await setRecordingPhase(.idle, in: appState)
         appState.discardPendingSession()
 
         #expect(appState.pendingSession == nil)
-        guard case .idle = appState.newSessionViewModel.state else {
-            Issue.record("Expected idle state after discarding a pending session while idle")
-            return
-        }
+        #expect(appState.captureCoordinator.phase == .idle)
     }
 
     @Test
@@ -567,10 +585,10 @@ final class AppStateTests {
         )
         let url = URL(fileURLWithPath: "/tmp/candidate")
         #expect(appState.isWorkspaceChangeAllowed)
-        appState.newSessionViewModel.state = .recording
+        await setRecordingPhase(.recording, in: appState)
         #expect(!appState.isWorkspaceChangeAllowed)
         await appState.selectWorkspace(url: url)
-        appState.newSessionViewModel.state = .idle
+        await setRecordingPhase(.idle, in: appState)
         for phase in [BundleInstallPhase.downloading(label: "ASR", progress: 0.5), .warmingUp] {
             appState.settingsViewModel.bundlePhase = phase
             #expect(!appState.isWorkspaceChangeAllowed)
@@ -583,7 +601,9 @@ final class AppStateTests {
         #expect(selections == 1)
     }
 
-    @Test
+    // Waits on the state itself, not a deadline: at the start of a full run the main actor can be
+    // held for seconds by other suites.
+    @Test(.timeLimit(.minutes(1)))
     func workspaceSelectionIsBlockedUntilRetranscriptionFinishes() async {
         let appState = makeAppState(services: makeServiceContainer(permissionService: MockPermissionService()))
         let session = RecordingSession(createdAt: .now, duration: 1, micAudioURL: "/tmp/audio.wav", title: "Test", status: .recorded)
@@ -591,9 +611,8 @@ final class AppStateTests {
         modelContainer.mainContext.insert(session)
         appState.jobsViewModel.reprocess(session: session, context: modelContainer.mainContext)
         #expect(!appState.isWorkspaceChangeAllowed)
-        await assertEventuallyTrue("Expected busy state to clear after workspace failure") {
-            appState.isWorkspaceChangeAllowed
-        }
+        await waitUntilObserved { appState.isWorkspaceChangeAllowed }
+        #expect(appState.isWorkspaceChangeAllowed)
     }
 
     // MARK: - Deletion sweep
@@ -900,9 +919,9 @@ final class AppStateTests {
     @Test
     func calendarStepWaitsForActiveCapture() async {
         let appState = await makeCalendarStepAppState(defaults: makeCalendarDefaults())
-        appState.newSessionViewModel.state = .recording
+        await setRecordingPhase(.recording, in: appState)
         #expect(appState.requiredOnboardingStep == nil)
-        appState.newSessionViewModel.state = .idle
+        await setRecordingPhase(.idle, in: appState)
         #expect(appState.requiredOnboardingStep == .calendar)
     }
 
@@ -932,7 +951,7 @@ final class AppStateTests {
 
         #expect(await appState.prepareCalendarSession(id) == .prepared)
         #expect(appState.pendingSession?.title == "Design review")
-        #expect(appState.newSessionViewModel.isIdle)
+        #expect(appState.captureCoordinator.phase == .idle)
         #expect(appState.calendarSuggestions.suggestions.isEmpty)
 
         appState.pendingSession?.title = "Edited"
@@ -959,12 +978,12 @@ final class AppStateTests {
     @Test
     func preparingDuringCaptureChangesNothing() async {
         let (appState, _, id) = await makeSuggestingAppState()
-        appState.newSessionViewModel.state = .recording
+        await setRecordingPhase(.recording, in: appState)
         appState.calendarSuggestions.setCaptureActive(true)
 
         #expect(await appState.prepareCalendarSession(id) == .unavailable)
         #expect(appState.pendingSession == nil)
-        #expect(!appState.newSessionViewModel.isIdle)
+        #expect(appState.captureCoordinator.hasRecording)
         #expect(appState.calendarSuggestions.suggestions.count == 1)
     }
 
@@ -1007,10 +1026,10 @@ final class AppStateTests {
         #expect(appState.pendingSession?.title == replacementTitle)
 
         let currentDraftID = appState.pendingSession!.id
-        appState.newSessionViewModel.state = .recording
+        await setRecordingPhase(.recording, in: appState)
         #expect(await appState.confirmCalendarTitleReplacement(id, draftID: currentDraftID) == .unavailable)
         #expect(appState.pendingSession?.title == replacementTitle)
-        #expect(!appState.newSessionViewModel.isIdle)
+        #expect(appState.captureCoordinator.hasRecording)
     }
 
     @Test
@@ -1031,14 +1050,14 @@ final class AppStateTests {
         let (appState, _, _) = await makeSuggestingAppState()
         appState.selectPendingSession()
         let draft = appState.pendingSession
-        appState.newSessionViewModel.state = .recording
+        await setRecordingPhase(.recording, in: appState)
 
         await appState.calendarSuggestions.setEnabled(false)
 
         #expect(appState.calendarSuggestions.visibleSuggestions.isEmpty)
         #expect(!appState.calendarSuggestions.hasRuntimeWork)
         #expect(appState.pendingSession == draft)
-        #expect(!appState.newSessionViewModel.isIdle)
+        #expect(appState.captureCoordinator.hasRecording)
     }
 
     @Test
@@ -1072,6 +1091,16 @@ final class AppStateTests {
             prepareDictationHandler: prepareDictationHandler, registerHotkeyHandler: registerHotkeyHandler,
             sessionDeletion: sessionDeletion, modelContext: modelContext,
             spliceReservations: spliceReservations ?? SpliceReservations())
+    }
+
+    /// Puts the app's recording in `phase` through the fake Recording service and waits until the
+    /// capture coordinator reads it.
+    private func setRecordingPhase(_ phase: RecordingPhase, in appState: AppState) async {
+        let service = appState.backgroundServices.recordingService as! FakeRecordingService
+        service.update { $0.phase = phase }
+        for _ in 0..<5_000 where appState.captureCoordinator.hasRecording != (phase != .idle) {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
     }
 
     private func makeServiceContainer(
@@ -1117,10 +1146,7 @@ final class AppStateTests {
             background: BackgroundServiceContainer(
                 workspaceService: workspaceService,
                 modelInstallService: ModelInstallService(workspaceService: workspaceService),
-                recordingService: RecordingService(
-                    workspaceService: workspaceService,
-                    modelContainer: modelContainer
-                ),
+                recordingService: FakeRecordingService(),
                 transcriptionService: transcriptionService,
                 retranscriptionService: retranscriptionService,
                 audioImportService: AudioImportService(retranscriptionService: retranscriptionService),
@@ -1136,6 +1162,19 @@ final class AppStateTests {
                 sessionJobs: SessionJobs()
             )
         )
+    }
+
+    /// Returns once `predicate` holds, re-checking it whenever an observed value it read changes.
+    private func waitUntilObserved(_ predicate: @escaping @MainActor () -> Bool) async {
+        while !predicate() {
+            await withCheckedContinuation { continuation in
+                withObservationTracking {
+                    _ = predicate()
+                } onChange: {
+                    continuation.resume()
+                }
+            }
+        }
     }
 
     private func assertEventuallyTrue(

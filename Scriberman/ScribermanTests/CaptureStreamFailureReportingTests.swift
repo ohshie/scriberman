@@ -187,71 +187,92 @@ struct CaptureStreamFailureReportingTests {
 
 
 
-    // MARK: - RecordingService.pendingError
+    // MARK: - The ending's capture error
 
-    @MainActor
-    private func makeService() throws -> RecordingService {
+    /// A service and a workspace it can record into.
+    private func makeService() throws -> (RecordingService, Workspace) {
+        let workspace = Workspace(
+            rootURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        )
+        try FileManager.default.createDirectory(at: workspace.rootURL, withIntermediateDirectories: true)
         let container = try ModelContainer(
             for: RecordingSession.self, ImportedSession.self, RecordingTranscriptSegment.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
-        return RecordingService(
-            workspaceService: MockWorkspaceService(),
-            modelContainer: container
+        let workspaceService = MockWorkspaceService()
+        workspaceService.requireWritableResult = .success(workspace)
+        let service = RecordingService(
+            workspaceService: workspaceService,
+            modelContainer: container,
+            hardware: MockRecoveryAudioDeviceHardware(),
+            mixdownCoordinator: MockRecordingMixdownCoordinator(),
+            screenVideoMuxer: MockScreenVideoMuxer(),
+            permissionChecker: {},
+            scopedAccessStarter: { _ in true },
+            scopedAccessStopper: { _ in },
+            captureSessionStarter: { try await CaptureStartProbe().start($0) },
+            captureHealthSleep: RecordingService.healthChecksNever,
+            writeSessionFailureLog: RecordingService.failureLogDiscarded,
+            startCheck: RecordingService.startCheckPassesAtOnce
         )
+        return (service, workspace)
     }
 
-    @Test @MainActor
-    func testReportedFailureSetsPendingErrorWhileRecording() async throws {
-        let service = try makeService()
-        await service.setRecordingStateForTesting(isRecording: true)
+    @Test
+    func aReportedFailureWhileRecordingIsCarriedByTheEnding() async throws {
+        let (service, workspace) = try makeService()
+        defer { try? FileManager.default.removeItem(at: workspace.rootURL) }
+        try await service.start(in: workspace)
 
         await service.reportCaptureStreamFailure(Self.connectionInterruptedError())
+        let ending = await service.stopReturningEnding()
 
-        let pending = await service.consumePendingError()
-        #expect(pending != nil)
-        #expect(
-            pending?.diagnosticDetail
-                == "Failed during stream due to application connection being interrupted"
-        )
+        #expect(ending?.error != nil)
+        #expect(ending?.error?.diagnosticDetail == "Failed during stream due to application connection being interrupted")
     }
 
-    @Test @MainActor
-    func testPendingErrorIsDeliveredOnceAndCleared() async throws {
-        let service = try makeService()
-        await service.setRecordingStateForTesting(isRecording: true)
+    @Test
+    func theErrorIsDeliveredOnceAndTheNextRecordingEndsWithoutIt() async throws {
+        let (service, workspace) = try makeService()
+        defer { try? FileManager.default.removeItem(at: workspace.rootURL) }
+        try await service.start(in: workspace)
         await service.reportCaptureStreamFailure(Self.windowLostError())
+        _ = await service.stopReturningEnding()
 
-        _ = await service.consumePendingError()
-        let second = await service.consumePendingError()
+        try await service.start(in: workspace)
+        let second = await service.stopReturningEnding()
 
-        #expect(second == nil)
+        #expect(second != nil)
+        #expect(second?.error == nil)
     }
 
-    @Test @MainActor
-    func testUserFacingWordingIsNotTheRawStreamError() async throws {
-        let service = try makeService()
-        await service.setRecordingStateForTesting(isRecording: true)
+    @Test
+    func theUserFacingWordingIsNotTheRawStreamError() async throws {
+        let (service, workspace) = try makeService()
+        defer { try? FileManager.default.removeItem(at: workspace.rootURL) }
+        try await service.start(in: workspace)
         await service.reportCaptureStreamFailure(Self.windowLostError())
 
-        let pending = await service.consumePendingError()
+        let error = await service.stopReturningEnding()?.error
 
         // The raw ScreenCaptureKit string is diagnostic only; what the user would see stays the
         // wording already defined on `RecordingError`.
-        #expect(pending?.localizedDescription == "Recording stopped because audio capture was interrupted.")
-        #expect(pending?.diagnosticDetail == "Failed to find any displays or windows to capture")
+        #expect(error?.localizedDescription == "Recording stopped because audio capture was interrupted.")
+        #expect(error?.diagnosticDetail == "Failed to find any displays or windows to capture")
     }
 
-    @Test @MainActor
-    func testFailureIsIgnoredWhenNotRecording() async throws {
-        let service = try makeService()
-        await service.setRecordingStateForTesting(isRecording: false)
+    @Test
+    func aFailureReportedWhileIdleIsNotCarriedIntoTheNextRecording() async throws {
+        let (service, workspace) = try makeService()
+        defer { try? FileManager.default.removeItem(at: workspace.rootURL) }
 
         await service.reportCaptureStreamFailure(Self.windowLostError())
+        try await service.start(in: workspace)
+        let ending = await service.stopReturningEnding()
 
         // A stream stopping as part of a normal teardown must not leave an error behind for the
         // next recording to pick up.
-        let pending = await service.consumePendingError()
-        #expect(pending == nil)
+        #expect(ending != nil)
+        #expect(ending?.error == nil)
     }
 }
