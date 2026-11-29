@@ -2595,6 +2595,46 @@ extension RecordingServicePauseTests {
     }
 
     @Test
+    func aMicrophoneThatStallsAcrossSleepFailStopsWithSavedAudioAndAFailureLog() async throws {
+        let fixture = try await makeFixture(health: Self.health(stallThreshold: 1, consecutiveRestartLimit: 1))
+        defer { fixture.remove() }
+        let id = try await fixture.start(appProcessID: 1)
+        let recorder = SnapshotRecorder(await fixture.service.events())
+        try fixture.sendUnified(Self.before, to: try #require(fixture.captures.unified.last))
+        await fixture.waitForMicFrames(960)
+        await fixture.waitForAppFrames(960)
+        await fixture.healthTick()
+
+        // Simulate capture delivering nothing while asleep, with no health checks until wake.
+        fixture.time.advance(ms: 8 * 60 * 60 * 1_000)
+        await fixture.healthTick()
+
+        #expect(fixture.captures.unified.count == 2)
+        #expect(await fixture.service.isRecording())
+        #expect(fixture.failureLogs.written.isEmpty)
+        // The replacement also delivers nothing. The next stall exhausts its restart budget.
+        fixture.time.advance(ms: 1_100)
+        await fixture.lastHealthTick()
+
+        #expect(await eventually { recorder.endings.count == 1 })
+        #expect(recorder.endings == [RecordingEnding(sessionID: id, reason: .failed(.restartsExhausted))])
+        #expect(await eventually { recorder.phases.last == .idle })
+        #expect(fixture.captures.liveSessionCount == 0)
+        let session = try fixture.session(id)
+        #expect(session.status == .recorded)
+        #expect(session.captureInterruptionCount == 1)
+        #expect(try samples(session.micAudioURL) == run(Self.before, 1))
+        #expect(try samples(session.appAudioURL) == run(Self.before, 1))
+        let failure = try #require(fixture.failureLogs.written.first)
+        #expect(fixture.failureLogs.written.count == 1)
+        #expect(failure.kind == .restartsExhausted)
+        #expect(failure.sessionID == id)
+        #expect(failure.micFrames == 960)
+        #expect(failure.appFrames == 960)
+        #expect(failure.restartAttempted)
+    }
+
+    @Test
     func exhaustedRestartsFailStopWithTheSessionSavedAndTheFailureLogWritten() async throws {
         let fixture = try await makeFixture(health: Self.health(stallThreshold: 1, consecutiveRestartLimit: 1))
         defer { fixture.remove() }

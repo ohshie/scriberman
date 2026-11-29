@@ -327,6 +327,29 @@ final class AppStateTests {
     }
 
     @Test
+    func wakePreservesTheRecordingAndItsCaptureMessage() async {
+        let appState = makeAppState(services: makeServiceContainer(permissionService: MockPermissionService()))
+        await setRecordingPhase(.recording, in: appState)
+        appState.newSessionViewModel.errorMessage = "Application audio capture failed. Recording microphone only."
+        let delegate = AppDelegate()
+        delegate.appState = appState
+        delegate.modelContext = modelContainer.mainContext
+        // Hold a pre-sleep stop task as a barrier for the asynchronous wake handler.
+        // Capture loss itself is exercised with the real service in the pause suite.
+        delegate.stopRecordingForLifecycleHandler = {}
+        delegate.handleWillSleep()
+        #expect(delegate.lifecycleStopTask != nil)
+
+        delegate.handleDidWake()
+
+        await assertEventuallyTrue("Expected wake to settle the pre-sleep task") {
+            delegate.lifecycleStopTask == nil
+        }
+        #expect(appState.captureCoordinator.phase == .recording)
+        #expect(appState.newSessionViewModel.errorMessage == "Application audio capture failed. Recording microphone only.")
+    }
+
+    @Test
     func testWakeCleanupWaitsForInFlightPreSleepStop() async {
         let delegate = AppDelegate()
         delegate.modelContext = modelContainer.mainContext
