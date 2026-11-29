@@ -565,18 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func performWakeCleanup() {
-        if let wakeCleanupHandler {
-            wakeCleanupHandler()
-            return
-        }
-
-        guard let appState else {
-            return
-        }
-
-        if appState.captureCoordinator.hasRecording {
-            appState.newSessionViewModel.reset()
-        }
+        wakeCleanupHandler?()
     }
 
     private func isRecordingForLifecycle() -> Bool {
