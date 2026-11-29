@@ -7,12 +7,7 @@ import SwiftData
 
 @MainActor
 @Observable
-final class NewSessionViewModel {
-    enum State {
-        case idle
-        case recording
-    }
-
+final class NewSessionViewModel: RecordingParticipant {
     private let workspaceService: WorkspaceServiceProtocol
     private let recordingService: RecordingServiceProtocol
     private let audioDeviceService: AudioDeviceServiceProtocol
@@ -20,11 +15,7 @@ final class NewSessionViewModel {
     private let screenCaptureService: ScreenCaptureServiceProtocol
     private let permissionService: PermissionServiceProtocol
     private var liveRecordingSession: LiveRecordingSession?
-    private var stopTask: Task<UUID?, Never>?
     private let liveTranscriptionService: any LiveTranscribing
-    private var recordingMonitorTask: Task<Void, Never>?
-    /// When the current recording started, or nil while idle.
-    private(set) var recordingStartedAt: Date?
 
     // MARK: - Idle session prompt
 
@@ -38,11 +29,6 @@ final class NewSessionViewModel {
         idlePromptPreferencesProvider?() ?? .default
     }
     private var idlePromptMachine = IdlePromptStateMachine()
-    private var captureHealthMonitor = CaptureHealthMonitor()
-    /// When capture health was last evaluated. The recording monitor ticks every 50 ms for the
-    /// level meters; sampling frame counts that often would mean twenty extra actor hops a second
-    /// for a check that only needs to be as fine-grained as the stall threshold.
-    private var lastCaptureHealthEvaluationAt: Date?
     private let userInputIdleProvider: any UserInputIdleProviding
     /// True when this session captures both mic and app audio (the only case the prompt applies to).
     private var isIdlePromptApplicable = false
@@ -51,58 +37,6 @@ final class NewSessionViewModel {
     var menuBarSettings: MenuBarSettings?
     var settingsViewModel: SettingsViewModel?
 
-    var state: State = .idle
-
-    // MARK: - Pause
-
-    /// True while the recording is paused. `state` stays `.recording`, so the sleep, quit and menu
-    /// checks on it keep treating a paused recording as one under way.
-    private(set) var isPaused = false
-    /// Set when a resume fails, which leaves the recording paused. Cleared by the next resume and
-    /// when the recording ends.
-    private(set) var resumeFailureMessage: String?
-
-    // MARK: - Captured microphone
-
-    /// The microphone the recording is capturing, from the recording monitor. Nil outside a
-    /// recording.
-    var capturedMicrophone: CapturedMicrophone? {
-        state == .recording ? monitoredCapturedMicrophone : nil
-    }
-    private var monitoredCapturedMicrophone: CapturedMicrophone?
-    /// True once the recording has captured microphone audio from a known device.
-    var hasCapturedMicrophone: Bool {
-        state == .recording && monitoredHasCapturedMicrophone
-    }
-    private var monitoredHasCapturedMicrophone = false
-    nonisolated static let resumeFailedMessage = "Recording could not be resumed."
-    /// How often a pause checks for the first microphone audio while it waits for it.
-    var pauseWaitPollInterval: Duration = .milliseconds(20)
-    /// When the current pause began, by `clock`.
-    private var pauseStartedAt: Date?
-    /// Paused time before the current pause, by `clock`.
-    private var completedPausesDuration: TimeInterval = 0
-    /// When the recording was last resumed, by the idle prompt's clock.
-    private var resumedAt: Date?
-    /// True once the microphone has written audio during this recording.
-    private var hasMicAudio = false
-    /// True once the start check passed on app audio while the microphone had written nothing.
-    private var startCheckPassedOnAppAudioAlone = false
-    // Separate wave inputs (design D4): the mic wave must not bounce when
-    // only app audio is loud, so the wave gets each source's level individually.
-    /// The levels sit outside observation: the wave reads them on each frame it draws,
-    /// so a level change invalidates no view.
-    @ObservationIgnored let meterLevels = MeterLevelBox()
-    /// Whole seconds since the current recording started. Kept apart from `state` and published
-    /// only when the second changes, so the monitor's 50 ms ticks reach the timer and nothing else.
-    private(set) var elapsedTime: TimeInterval = 0
-    var isIdle: Bool {
-        if case .idle = state {
-            return true
-        }
-
-        return false
-    }
     var liveSegments: [TranscriptSegment] = []
     /// What following the transcript watches. The count stops changing at the 100-segment cap,
     /// where each new segment replaces the oldest; the newest segment's identity does not.
@@ -122,11 +56,6 @@ final class NewSessionViewModel {
     /// in the context, so the next successful save writes them; the IDs are kept to report a count.
     private var unsavedSegmentIDs: Set<UUID> = []
     private let saveContext: @MainActor (ModelContext) throws -> Void
-    private var startVerificationTask: Task<Void, Never>?
-    /// Writes a session's failure log. Replaceable so tests can see what each failure path passes.
-    var writeSessionFailureLog: (SessionFailureLogWriter.Failure, Workspace) -> Void = { failure, workspace in
-        SessionFailureLogWriter().write(failure, in: workspace)
-    }
     private let logger = Logger(subsystem: "Scriberman", category: "NewSessionViewModel")
     var availableDevices: [AudioInputDevice] {
         audioDeviceService.availableDevices
@@ -135,9 +64,8 @@ final class NewSessionViewModel {
         get { audioDeviceService.selectedDevice }
         set {
             audioDeviceService.selectedDevice = newValue
-            let desiredUID = newValue?.uid
-            Task { [weak self] in
-                await self?.retargetRecordingMicIfNeeded(desiredDeviceUID: desiredUID)
+            Task { [recordingService] in
+                await recordingService.retargetMic(newValue)
             }
         }
     }
@@ -258,20 +186,19 @@ final class NewSessionViewModel {
         screenRecordingStatus == .granted
     }
 
+    /// The window's selections can be recorded. Whether a recording is already under way is the
+    /// capture coordinator's to say.
     var canRecord: Bool {
         guard microphonePermissionGranted else {
             return false
         }
-        if case .idle = state {
-            if recordAppAudio && selectedApp == nil {
-                return false
-            }
-            if recordScreen && effectiveCaptureDisplayID == nil {
-                return false
-            }
-            return true
+        if recordAppAudio && selectedApp == nil {
+            return false
         }
-        return false
+        if recordScreen && effectiveCaptureDisplayID == nil {
+            return false
+        }
+        return true
     }
 
     init(
@@ -285,10 +212,8 @@ final class NewSessionViewModel {
         userInputIdleProvider: any UserInputIdleProviding = SystemUserInputIdleProvider(),
         userDefaults _: UserDefaults = .standard,
         liveTranscriptionService: (any LiveTranscribing)? = nil,
-        saveContext: @escaping @MainActor (ModelContext) throws -> Void = { try $0.save() },
-        audioSyncConfig: AudioSyncConfig = AudioSyncConfig()
+        saveContext: @escaping @MainActor (ModelContext) throws -> Void = { try $0.save() }
     ) {
-        self.audioSyncConfig = audioSyncConfig
         self.saveContext = saveContext
         self.userInputIdleProvider = userInputIdleProvider
         self.liveTranscriptionService = liveTranscriptionService ?? LiveTranscriptionService(speakerEmbeddingStore: speakerEmbeddingStore)
@@ -301,97 +226,17 @@ final class NewSessionViewModel {
         enforceAppAudioSelectionForCurrentPermissions()
     }
 
+    /// Clears what the window shows about the last recording: its error, failure panel and idle
+    /// prompt.
     func reset() {
-        recordingMonitorTask?.cancel()
-        recordingMonitorTask = nil
-        startVerificationTask?.cancel()
-        startVerificationTask = nil
         if didFailToStartRecording {
             dismissRecordingStartFailure()
         }
-        recordingStartedAt = nil
         activeRecordingSessionID = nil
         errorMessage = nil
-        meterLevels.mic = 0
-        meterLevels.app = 0
-        state = .idle
-        clearPauseState()
         dismissIdlePrompt()
         isIdlePromptApplicable = false
         idlePromptMachine = IdlePromptStateMachine()
-        captureHealthMonitor = CaptureHealthMonitor(configuration: captureHealthConfiguration)
-        lastCaptureHealthEvaluationAt = nil
-        lastCaptureHealthEffect = .none
-    }
-
-    /// Forgets the pause state of the recording that ended.
-    private func clearPauseState() {
-        isPaused = false
-        resumeFailureMessage = nil
-        pauseStartedAt = nil
-        completedPausesDuration = 0
-        resumedAt = nil
-        hasMicAudio = false
-        startCheckPassedOnAppAudioAlone = false
-    }
-
-    /// Waits until the microphone has written audio, so a pause cannot make a start look dead.
-    /// The wait also ends when the start check has passed on app audio alone, or under the
-    /// recorder fallback, which has no frame count. False when the recording ended or the waiting
-    /// task was cancelled.
-    func waitForFirstMicAudio() async -> Bool {
-        while !Task.isCancelled {
-            guard !isIdle, await recordingService.isRecording(), !Task.isCancelled else { return false }
-            if hasMicAudio || startCheckPassedOnAppAudioAlone { return true }
-            let counts = await recordingService.captureFrameCounts()
-            guard !Task.isCancelled else { return false }
-            guard let micFrames = counts.mic else { return true }
-            if micFrames > 0 {
-                hasMicAudio = true
-                return true
-            }
-            try? await Task.sleep(for: pauseWaitPollInterval)
-        }
-        return false
-    }
-
-    /// Pauses capture. True when the recording is paused.
-    func pauseCapture() async -> Bool {
-        guard await recordingService.pauseRecording(), !isIdle else { return false }
-        if !isPaused {
-            isPaused = true
-            pauseStartedAt = clock()
-        }
-        return true
-    }
-
-    /// Resumes capture. True when the recording runs. A failed resume leaves it paused and sets
-    /// `resumeFailureMessage`.
-    func resumeCapture() async -> Bool {
-        guard await recordingService.resumeRecording() else {
-            if !isIdle {
-                resumeFailureMessage = Self.resumeFailedMessage
-            }
-            return false
-        }
-        guard isPaused else { return true }
-        if let pauseStartedAt {
-            completedPausesDuration += max(0, clock().timeIntervalSince(pauseStartedAt))
-        }
-        pauseStartedAt = nil
-        isPaused = false
-        resumeFailureMessage = nil
-        let now = Date()
-        resumedAt = now
-        // Nothing is written while paused, so the pause is not a stall. The restart budget stays.
-        captureHealthMonitor.restartStallClocks(at: now)
-        return true
-    }
-
-    /// Recorded time: wall time since the start, less the time spent paused.
-    private func recordedSeconds(since startedAt: Date, now: Date) -> TimeInterval {
-        let currentPause = pauseStartedAt.map { max(0, now.timeIntervalSince($0)) } ?? 0
-        return max(0, now.timeIntervalSince(startedAt) - completedPausesDuration - currentPause)
     }
 
     /// Tears the prompt down. Safe to call when it is not showing.
@@ -483,203 +328,92 @@ final class NewSessionViewModel {
         )
     }
 
-    /// Starts a recording from the window's current selections.
-    @discardableResult
-    func startRecording(title: String, context: ModelContext) async -> RecordingSession? {
-        await startRecording(windowChoice(title: title), context: context)?.session
-    }
+    /// The app the last request asked for, as resolved at that start.
+    private var requestedApp: CapturedApp?
 
-    /// Starts a recording of `choice`. Reads no selection from the window, so a caller's choice
-    /// cannot be changed by another caller's selections.
-    @discardableResult
-    func startRecording(_ choice: CaptureChoice, context: ModelContext) async -> CaptureStart? {
-        guard liveRecordingSession == nil, stopTask == nil else { return nil }
-        recordingMonitorTask?.cancel()
-        recordingMonitorTask = nil
+    func recordingRequest(for choice: CaptureChoice) async throws -> RecordingRequest {
         if didFailToStartRecording {
             dismissRecordingStartFailure()
         }
         errorMessage = nil
+        let workspace = try await workspaceService.requireAuthorizedWorkspace()
+        let windowSelectionBeforeRefresh = appAudioService.selectedApp
+        appAudioService.refreshRunningApps()
+        let app = resolvedApp(for: choice.app, windowSelectionBeforeRefresh: windowSelectionBeforeRefresh)
+        requestedApp = app
+        return RecordingRequest(
+            workspace: workspace,
+            title: choice.title,
+            microphone: choice.microphone,
+            preferredMicrophoneUID: choice.preferredMicrophoneUID ?? choice.microphone?.uid,
+            app: app.map { RecordingRequest.App(name: $0.name, processID: $0.pid) },
+            displayID: choice.displayID
+        )
+    }
 
-        do {
-            let workspace = try await workspaceService.requireAuthorizedWorkspace()
-            let windowSelectionBeforeRefresh = appAudioService.selectedApp
-            appAudioService.refreshRunningApps()
+    func recordingStarted(_ started: RecordingStart, request: RecordingRequest, context: ModelContext) {
+        let selectedApp = requestedApp
+        let selectedDevice = request.microphone
+        liveRecordingSession = started.live
 
-            var selectedCapturedAppName: String?
-            var selectedAppProcessID: pid_t?
-            let captureDisplayID = choice.displayID
-            let selectedApp = resolvedApp(for: choice.app, windowSelectionBeforeRefresh: windowSelectionBeforeRefresh)
-            let selectedDevice = choice.microphone
-            let preferredMicUID = choice.preferredMicrophoneUID ?? selectedDevice?.uid
+        var fallbackMessage: String?
+        if selectedApp != nil, !started.isAppCaptured {
+            fallbackMessage = "App audio capture unavailable. Enable Scriberman in System Settings > Privacy & Security > Screen & System Audio Recording, then relaunch app. Falling back to microphone-only recording."
+        } else if selectedDevice != nil, started.microphone == nil {
+            fallbackMessage = "Selected microphone unavailable. Falling back to system default microphone."
+        }
 
-            if let selectedApp {
-                selectedCapturedAppName = selectedApp.name
-                selectedAppProcessID = selectedApp.pid
-            }
+        if let selectedDevice {
+            audioDeviceService.incrementUsage(for: selectedDevice.uid)
+        }
+        if let selectedApp {
+            appAudioService.incrementUsage(for: selectedApp.bundleID)
+        }
+        menuBarSettings?.lastUsedMicUID = request.preferredMicrophoneUID
+        menuBarSettings?.lastUsedAppBundleID = selectedApp?.bundleID
 
-            let selectedMicDeviceID = selectedDevice?.id
-            var capturedApp = selectedApp
-            var capturedMicrophone = selectedDevice
-            var startError: Error?
-            var recordingSessionID: UUID?
-            var fallbackMessage: String?
+        if let fallbackMessage {
+            errorMessage = fallbackMessage
+        }
 
-            do {
-                recordingSessionID = try await startRecordingAttempt(
-                    in: workspace,
-                    micDeviceID: selectedMicDeviceID,
-                    preferredMicDeviceUID: preferredMicUID,
-                    captureDisplayID: captureDisplayID,
-                    capturedAppName: selectedCapturedAppName,
-                    appProcessID: selectedAppProcessID,
-                    title: choice.title
-                )
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch RecordingError.noAudioAtStart {
-                throw RecordingError.noAudioAtStart
-            } catch {
-                startError = error
-            }
+        activeRecordingSessionID = started.sessionID
+        unsavedSegmentIDs = []
+        unsavedTranscriptSegmentCount = 0
+        liveSegments = []
+        // The idle prompt only applies to mic + app sessions.
+        isIdlePromptApplicable = selectedApp != nil
+        idlePromptMachine = IdlePromptStateMachine()
+        isIdlePromptVisible = false
 
-            if let error = startError, selectedAppProcessID != nil {
-                logger.warning("App audio start failed; retrying as microphone-only. error=\(error.localizedDescription, privacy: .public)")
-                fallbackMessage = "App audio capture unavailable. Enable Scriberman in System Settings > Privacy & Security > Screen & System Audio Recording, then relaunch app. Falling back to microphone-only recording."
+        connectLiveRecordingSession(started.live, workspace: request.workspace, context: context)
+    }
 
-                do {
-                    recordingSessionID = try await startRecordingAttempt(
-                        in: workspace,
-                        micDeviceID: selectedMicDeviceID,
-                        preferredMicDeviceUID: preferredMicUID,
-                        captureDisplayID: captureDisplayID,
-                        capturedAppName: nil,
-                        appProcessID: nil,
-                        title: choice.title
-                    )
-                    startError = nil
-                    capturedApp = nil
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch RecordingError.noAudioAtStart {
-                    throw RecordingError.noAudioAtStart
-                } catch {
-                    startError = error
-                }
-            }
-
-            if let error = startError, selectedMicDeviceID != nil {
-                logger.warning("Selected microphone start failed; retrying on system default. error=\(error.localizedDescription, privacy: .public)")
-                do {
-                    recordingSessionID = try await startRecordingAttempt(
-                        in: workspace,
-                        micDeviceID: nil,
-                        preferredMicDeviceUID: preferredMicUID,
-                        captureDisplayID: captureDisplayID,
-                        capturedAppName: nil,
-                        appProcessID: nil,
-                        title: choice.title
-                    )
-                    startError = nil
-                    capturedApp = nil
-                    capturedMicrophone = nil
-                    if fallbackMessage == nil {
-                        fallbackMessage = "Selected microphone unavailable. Falling back to system default microphone."
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch RecordingError.noAudioAtStart {
-                    throw RecordingError.noAudioAtStart
-                } catch {
-                    startError = error
-                }
-            }
-
-            if let startError {
-                throw startError
-            }
-            guard let recordingSessionID else {
-                throw RecordingError.failedToStart("Recording session could not be created.")
-            }
-
-            if let selectedDevice {
-                audioDeviceService.incrementUsage(for: selectedDevice.uid)
-            }
-
-            if let selectedApp {
-                appAudioService.incrementUsage(for: selectedApp.bundleID)
-            }
-
-            menuBarSettings?.lastUsedMicUID = preferredMicUID
-            menuBarSettings?.lastUsedAppBundleID = selectedApp?.bundleID
-
-            if let fallbackMessage {
-                errorMessage = fallbackMessage
-            }
-
-            recordingStartedAt = clock()
-            clearPauseState()
-            activeRecordingSessionID = recordingSessionID
-            unsavedSegmentIDs = []
-            unsavedTranscriptSegmentCount = 0
-            elapsedTime = 0
-            state = .recording
-            liveSegments = []
-            // The idle prompt only applies to mic + app sessions.
-            isIdlePromptApplicable = selectedAppProcessID != nil
-            idlePromptMachine = IdlePromptStateMachine()
-            captureHealthMonitor = CaptureHealthMonitor(configuration: captureHealthConfiguration)
-            lastCaptureHealthEvaluationAt = nil
-            lastCaptureHealthEffect = .none
-            isIdlePromptVisible = false
-
-            // Scheduled here, immediately after capture started, and deliberately not after the
-            // live-transcription start below. That start loads ASR and diarizer models and takes
-            // an unbounded amount of time; sequencing verification behind it deferred the check by
-            // that duration, which defeats catching a dead recording before anything worth keeping
-            // was said.
-            verifyRecordingStart(
-                sessionID: recordingSessionID,
-                workspace: workspace,
-                context: context,
-                captureStartedAt: recordingStartedAt ?? Date()
-            )
-
-            let session = try? RecordingSession.fetch(id: recordingSessionID, in: context)
-            let isScreenCaptured = captureDisplayID != nil ? await recordingService.isScreenCaptureActive() : false
-
-            if let liveRecordingSession {
-                connectLiveRecordingSession(liveRecordingSession, workspace: workspace, context: context)
-            }
-
-            startRecordingMonitor(workspace: workspace, context: context)
-            guard let session else { return nil }
-            return CaptureStart(
-                session: session,
-                capture: CaptureSources(
-                    microphoneUID: capturedMicrophone?.uid,
-                    appBundleID: capturedApp?.bundleID,
-                    displayID: isScreenCaptured ? captureDisplayID : nil
-                )
-            )
-        } catch is CancellationError {
-            state = .idle
-            return nil
-        } catch {
+    func recordingNotStarted(_ error: any Error) {
+        switch error {
+        case is CancellationError:
+            break
+        case let failure as RecordingStartCheckFailure:
+            presentFailedStart(sessionID: failure.sessionID)
+        default:
             errorMessage = error.localizedDescription
-            state = .idle
-            return nil
         }
     }
 
-    @discardableResult
-    func startRecording(
-        title: String,
-        micDeviceUID: String?,
-        app: CapturedApp?,
-        context: ModelContext
-    ) async -> RecordingSession? {
-        await startRecording(quickStartChoice(micDeviceUID: micDeviceUID, app: app, title: title), context: context)?.session
+    func recordingUpdated(_ snapshot: RecordingSnapshot) {
+        evaluateIdlePrompt(snapshot)
+    }
+
+    func recordingFailed(sessionID: UUID?) {
+        didFailToStartRecording = true
+        failedStartSessionID = sessionID
+        onRecordingStartFailurePresentationChanged?(true)
+    }
+
+    /// Applies the menu bar's last-used microphone and app and returns them as the choice.
+    func quickStartChoice(micDeviceUID: String?, appBundleID: String?, title: String) -> CaptureChoice {
+        appAudioService.refreshRunningApps()
+        let app = runningApps.first { $0.bundleID == appBundleID }
+        return quickStartChoice(micDeviceUID: micDeviceUID, app: app, title: title)
     }
 
     /// Applies `micDeviceUID` and `app` as the window's selections and returns the choice to record.
@@ -727,47 +461,35 @@ final class NewSessionViewModel {
         return appAudioService.runningApps.first(where: { $0.bundleID == chosen.bundleID }) ?? chosen
     }
 
-    func stopRecording(context: ModelContext) async -> RecordingSession? {
-        if let stopTask {
-            guard let id = await stopTask.value else { return nil }
-            return try? RecordingSession.fetch(id: id, in: context)
+    /// Shows `error`, then saves the ended recording's live transcript to `sessionID`, or to the
+    /// recording's own session when the ending names none. Concurrent calls share the live session's drain. The
+    /// first call back from the drain saves the transcript without suspending, so a later one finds
+    /// it saved.
+    func recordingEnded(sessionID endingSessionID: UUID?, error: RecordingError?, context: ModelContext) async {
+        if let error {
+            errorMessage = error.localizedDescription
         }
-        let task = Task { await self.performStopRecording(context: context)?.id }
-        stopTask = task
-        let id = await task.value
-        stopTask = nil
-        guard let id else { return nil }
-        return try? RecordingSession.fetch(id: id, in: context)
-    }
-
-    private func performStopRecording(context: ModelContext) async -> RecordingSession? {
-        recordingMonitorTask?.cancel()
-        recordingMonitorTask = nil
-        startVerificationTask?.cancel()
-        startVerificationTask = nil
-
-        let sessionID = await recordingService.stopRecording() ?? activeRecordingSessionID
-        let liveResult = await drainLiveRecordingSession()
+        let liveSession = liveRecordingSession
+        let sessionID = endingSessionID ?? activeRecordingSessionID
+        let liveResult = await liveSession?.drainTranscription(using: liveTranscriptionService)
+            ?? LiveSessionResult(segments: [])
+        if let liveSession {
+            guard liveRecordingSession === liveSession else { return }
+            liveRecordingSession = nil
+        }
         activeRecordingSessionID = nil
-        clearPauseState()
         // Tear the idle prompt down however the session ends (panel, UI button, menu bar,
         // app lifecycle), not just via reset().
         dismissIdlePrompt()
         isIdlePromptApplicable = false
         idlePromptMachine = IdlePromptStateMachine()
-        captureHealthMonitor = CaptureHealthMonitor(configuration: captureHealthConfiguration)
-        lastCaptureHealthEvaluationAt = nil
-        lastCaptureHealthEffect = .none
-        
+
         var fetchedSession: RecordingSession?
         if let sessionID = sessionID {
             fetchedSession = try? RecordingSession.fetch(id: sessionID, in: context)
         }
         
-        guard let session = fetchedSession else {
-            state = .idle
-            return nil
-        }
+        guard let session = fetchedSession else { return }
 
         relabelPersistedSegments(of: session, using: liveResult.finalSpeakerIDs)
         backfillPersistedSegments(liveResult.segments, to: session, context: context)
@@ -782,9 +504,6 @@ final class NewSessionViewModel {
             unsavedTranscriptSegmentCount = unsavedSegmentIDs.count
             logger.error("Saving the transcript at stop failed with \(self.unsavedSegmentIDs.count, privacy: .public) live segment(s) unsaved: \(error.localizedDescription, privacy: .public)")
         }
-        
-        state = .idle
-        return session
     }
 
     /// Gives every segment persisted during recording its speaker's final ID, matched by segment
@@ -878,142 +597,13 @@ final class NewSessionViewModel {
         return selectedDisplayID
     }
 
-    /// How long after a successful start to check that audio is actually being written.
-    ///
-    /// Long enough for the first buffers to land on both capture paths, short enough that a dead
-    /// recording is caught before the user has said anything worth keeping.
-    static let defaultStartVerificationDelay: Duration = .seconds(1)
-
-    /// Overridable so tests can exercise the verify/retry sequence without waiting real seconds.
-    var startVerificationDelay: Duration = NewSessionViewModel.defaultStartVerificationDelay
-
-    /// How much of `delay` is left, measured from `start`. Zero once it has already elapsed.
-    ///
-    /// Pure so the anchoring is testable without a clock: the point of the verification delay is
-    /// that it is counted from the moment capture started, not from whenever the checking task got
-    /// around to running.
-    static func remainingDelay(_ delay: Duration, since start: Date, now: Date) -> Duration {
-        let elapsed = now.timeIntervalSince(start)
-        guard elapsed > 0 else { return delay }
-        let remaining = delay - .seconds(elapsed)
-        return remaining > .zero ? remaining : .zero
-    }
-
-    /// Verifies, one second after start, that frames are being written; restarts capture once if
-    /// not; and fails the session if the restart does not help.
-    ///
-    /// Runs detached so the UI shows the recording immediately rather than stalling a second on a
-    /// check that almost always passes.
-    private func verifyRecordingStart(
-        sessionID: UUID,
-        workspace: Workspace,
-        context: ModelContext,
-        captureStartedAt: Date
-    ) {
-        startVerificationTask?.cancel()
-        startVerificationTask = Task { [weak self] in
-            guard let self else { return }
-
-            // Anchored to when capture started, not to when this task happened to begin running,
-            // so unrelated start-up work cannot push the check later.
-            try? await Task.sleep(
-                for: Self.remainingDelay(
-                    startVerificationDelay,
-                    since: captureStartedAt,
-                    now: Date()
-                )
-            )
-            guard !Task.isCancelled else { return }
-
-            var counts = await recordingService.captureFrameCounts()
-            if RecordingStartVerifier.verdict(micFrames: counts.mic, appFrames: counts.app) != .dead {
-                notePassedStartCheck(micFrames: counts.mic)
-                return
-            }
-
-            logger.warning("Recording start verification found no frames written; restarting capture.")
-            let didRestart = await recordingService.restartAudioCapture()
-
-            if didRestart {
-                try? await Task.sleep(for: startVerificationDelay)
-                guard !Task.isCancelled else { return }
-                counts = await recordingService.captureFrameCounts()
-                if RecordingStartVerifier.verdict(micFrames: counts.mic, appFrames: counts.app) != .dead {
-                    notePassedStartCheck(micFrames: counts.mic)
-                    return
-                }
-            }
-
-            await failRecordingStart(
-                sessionID: sessionID,
-                workspace: workspace,
-                context: context,
-                counts: counts,
-                restartAttempted: didRestart
-            )
-        }
-    }
-
-    /// Records what a passed start check saw, for a pause waiting for microphone audio.
-    private func notePassedStartCheck(micFrames: Int64?) {
-        if let micFrames, micFrames > 0 {
-            hasMicAudio = true
-        } else if micFrames == 0 {
-            startCheckPassedOnAppAudioAlone = true
-        }
-    }
-
-    private func failRecordingStart(
-        sessionID: UUID,
-        workspace: Workspace,
-        context: ModelContext,
-        counts: (mic: Int64?, app: Int64?, micWriteFailures: Int, appWriteFailures: Int),
-        restartAttempted: Bool
-    ) async {
-        let startedAt = recordingStartedAt ?? Date()
-        let lastError = await recordingService.consumePendingError()?.localizedDescription
-
-        writeSessionFailureLog(
-            SessionFailureLogWriter.Failure(
-                kind: .startVerification,
-                sessionID: sessionID,
-                startedAt: startedAt,
-                micFrames: counts.mic,
-                appFrames: counts.app,
-                micWriteFailures: counts.micWriteFailures,
-                appWriteFailures: counts.appWriteFailures,
-                restartAttempted: restartAttempted,
-                lastError: lastError
-            ),
-            workspace
-        )
-
-        _ = await recordingService.stopRecording()
-        _ = await drainLiveRecordingSession()
-        recordingMonitorTask?.cancel()
-        recordingMonitorTask = nil
+    /// Shows a start the service failed because nothing was written. The service kept the session,
+    /// marked failed, with its failure log.
+    private func presentFailedStart(sessionID: UUID) {
         activeRecordingSessionID = nil
-        recordingStartedAt = nil
-        clearPauseState()
-        meterLevels.mic = 0
-        meterLevels.app = 0
         dismissIdlePrompt()
         isIdlePromptApplicable = false
         idlePromptMachine = IdlePromptStateMachine()
-        captureHealthMonitor = CaptureHealthMonitor(configuration: captureHealthConfiguration)
-        lastCaptureHealthEvaluationAt = nil
-        lastCaptureHealthEffect = .none
-
-        // Mark the session failed rather than deleting it: this reuses the status vocabulary the
-        // jobs pipeline already uses for failures, and leaves the row to point at its log.
-        if let session = try? RecordingSession.fetch(id: sessionID, in: context) {
-            let reason = lastError ?? "Recording produced no audio."
-            session.status = .error(reason)
-            session.errorMessage = reason
-            try? context.save()
-        }
-
-        state = .idle
         didFailToStartRecording = true
         failedStartSessionID = sessionID
         onRecordingStartFailurePresentationChanged?(true)
@@ -1026,213 +616,11 @@ final class NewSessionViewModel {
         onRecordingStartFailurePresentationChanged?(false)
     }
 
-    private func startRecordingMonitor(workspace: Workspace, context: ModelContext) {
-        recordingMonitorTask?.cancel()
-        monitoredCapturedMicrophone = nil
-        monitoredHasCapturedMicrophone = false
-        recordingMonitorTask = Task { [weak self] in
-            while let self, !Task.isCancelled {
-                let isRecording = await recordingService.isRecording()
-                guard isRecording else {
-                    // `state = .idle` used to sit inside the `if let pendingError`, and
-                    // `pendingError` was never assigned, so it was unreachable: capture ending
-                    // behind the view model's back left the UI showing a recording forever.
-                    if let pendingError = await recordingService.consumePendingError() {
-                        errorMessage = pendingError.localizedDescription
-                    }
-                    state = .idle
-                    clearPauseState()
-                    break
-                }
-
-                // The wave rests while paused, whatever the service last measured.
-                let levels = isPaused ? (mic: Float(0), app: Float(0)) : await recordingService.audioLevels()
-                meterLevels.mic = levels.mic
-                meterLevels.app = levels.app
-                let captured = await recordingService.capturedMicrophone()
-                if captured != monitoredCapturedMicrophone {
-                    CaptureTrace.log("uiCapturedMic", "state=\(String(describing: captured))")
-                    monitoredCapturedMicrophone = captured
-                    if case .capturing = captured { monitoredHasCapturedMicrophone = true }
-                }
-                let now = clock()
-                let startedAt = recordingStartedAt ?? now
-                let wholeSeconds = recordedSeconds(since: startedAt, now: now).rounded(.down)
-                if wholeSeconds != elapsedTime {
-                    elapsedTime = wholeSeconds
-                }
-
-                await evaluateIdlePrompt(recordingStartedAt: startedAt)
-                // Nothing is written while paused, so health is not judged then.
-                if !isPaused {
-                    await evaluateCaptureHealth(workspace: workspace, context: context)
-                }
-
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-        }
-    }
-
-    /// Supplies the recording start time and the time the monitor computes elapsed time from.
-    /// Overridable so tests can move time without waiting real seconds. Idle prompt, capture
-    /// health and snooze timing read `Date()` themselves.
-    var clock: @MainActor () -> Date = { Date() }
-
-    // MARK: - Capture health
-
-    /// How this view model configures `CaptureHealthMonitor`. Overridable so tests can exercise
-    /// detection without waiting real seconds, mirroring `startVerificationDelay`.
-    var captureHealthConfiguration: CaptureHealthMonitor.Configuration = .default
-
-    /// How often capture health is evaluated. The recording monitor's own tick is 50 ms, which is
-    /// what the level meters need and far finer than a stall threshold measured in seconds.
-    var captureHealthEvaluationInterval: TimeInterval = 1
-
-    /// The effect the monitor produced on its most recent evaluation. Observed by tests; while
-    /// detection is observation-only this is also the only record of what it decided.
-    private(set) var lastCaptureHealthEffect: CaptureHealthMonitor.Effect = .none
-
-    /// Whether this recording's capture has been restarted at least once.
-    var wasCaptureInterrupted: Bool { captureHealthMonitor.wasInterrupted }
-
-    private let audioSyncConfig: AudioSyncConfig
-
-    /// The flag values the current recording started with. Whether a detected capture death is
-    /// acted on, or only observed and logged, comes from here.
-    private var activeAudioSyncFlags: AudioSyncFlags?
-
-    /// Set while a restart is in flight, so the 50 ms monitor loop cannot start a second one on top
-    /// of it. Mirrors `RecordingService.isRecoveringMicCapture`.
-    private var isRecoveringCapture = false
-
-    /// Evaluates capture health at most once per `captureHealthEvaluationInterval`, and applies the
-    /// resulting effect.
-    private func evaluateCaptureHealth(workspace: Workspace, context: ModelContext) async {
-        let now = Date()
-        if let last = lastCaptureHealthEvaluationAt,
-           now.timeIntervalSince(last) < captureHealthEvaluationInterval {
-            return
-        }
-        lastCaptureHealthEvaluationAt = now
-
-        guard !isRecoveringCapture else { return }
-
-        let snapshot = await recordingService.captureHealthSnapshot()
-        // A pause that began while the snapshot was taken.
-        guard !isPaused else { return }
-        guard let sessionID = activeRecordingSessionID else {
-            _ = captureHealthMonitor.update(now: now, snapshot: snapshot, isRecording: false)
-            lastCaptureHealthEffect = .none
-            return
-        }
-        let effect = captureHealthMonitor.update(now: now, snapshot: snapshot, isRecording: true)
-        lastCaptureHealthEffect = effect
-        logCaptureHealthGraceEvent(snapshot: snapshot)
-
-        guard effect != .none else { return }
-        let mic = snapshot.micFrames.map(String.init) ?? "unavailable"
-        let app = snapshot.appFrames.map(String.init) ?? "not captured"
-        let failures = snapshot.streamFailureCount
-        let restarts = captureHealthMonitor.restartsIssued
-
-        guard activeAudioSyncFlags?.isCaptureHealthRecoveryEnabled == true else {
-            let action = effect == .restart ? "restart capture" : "stop the recording"
-            logger.warning(
-                "Capture health would \(action, privacy: .public) (recovery disabled). micFrames=\(mic, privacy: .public) appFrames=\(app, privacy: .public) streamFailures=\(failures, privacy: .public) restartsIssued=\(restarts, privacy: .public)"
-            )
-            return
-        }
-
-        switch effect {
-        case .none:
-            return
-        case .restart:
-            logger.warning(
-                "Capture health restarting capture. micFrames=\(mic, privacy: .public) appFrames=\(app, privacy: .public) streamFailures=\(failures, privacy: .public) restartsIssued=\(restarts, privacy: .public)"
-            )
-            isRecoveringCapture = true
-            let didRestart = await recordingService.restartAudioCaptureInPlace()
-            isRecoveringCapture = false
-            if !didRestart {
-                // The monitor's budget still governs: a restart that would not start is simply not
-                // a recovery, and the next evaluation counts it against the consecutive limit.
-                logger.error("Capture restart did not take. Captured audio is retained.")
-            }
-        case .fail:
-            logger.error(
-                "Capture health stopping the recording; restarts exhausted. micFrames=\(mic, privacy: .public) appFrames=\(app, privacy: .public) streamFailures=\(failures, privacy: .public) restartsIssued=\(restarts, privacy: .public)"
-            )
-            await failRecordingAfterCaptureLoss(
-                sessionID: sessionID,
-                workspace: workspace,
-                context: context,
-                snapshot: snapshot
-            )
-        }
-    }
-
-    private func logCaptureHealthGraceEvent(snapshot: CaptureHealthMonitor.Snapshot) {
-        guard let event = captureHealthMonitor.lastGraceEvent else { return }
-        let mic = snapshot.micFrames.map(String.init) ?? "unavailable"
-        let transition = snapshot.lastMicTransition.map { String($0.number) } ?? "none"
-        switch event {
-        case .started:
-            logger.notice(
-                "Capture health grace period started: mic stalled after a mic transition. transition=\(transition, privacy: .public) seconds=\(CaptureHealthMonitor.gracePeriod, privacy: .public) micFrames=\(mic, privacy: .public)"
-            )
-        case .recovered:
-            logger.notice(
-                "Capture health grace period outcome: recovered, mic buffers arrived. transition=\(transition, privacy: .public) micFrames=\(mic, privacy: .public)"
-            )
-        case .expired:
-            logger.warning(
-                "Capture health grace period outcome: expired without mic buffers; handling as dead capture. transition=\(transition, privacy: .public) micFrames=\(mic, privacy: .public)"
-            )
-        }
-    }
-
-    /// Ends a recording whose capture could not be recovered.
-    ///
-    /// Unlike a failed *start*, this recording captured audio, so it is finalized through the normal
-    /// stop path rather than discarded: `stopRecording` closes the writers, writes the timing
-    /// sidecars, and runs mixdown over everything that was captured on both sides of the outage.
-    private func failRecordingAfterCaptureLoss(
-        sessionID: UUID,
-        workspace: Workspace,
-        context: ModelContext,
-        snapshot: CaptureHealthMonitor.Snapshot
-    ) async {
-        startVerificationTask?.cancel()
-        startVerificationTask = nil
-
-        let startedAt = recordingStartedAt ?? Date()
-        let lastError = await recordingService.consumePendingError()
-        writeSessionFailureLog(
-            SessionFailureLogWriter.Failure(
-                kind: .restartsExhausted,
-                sessionID: sessionID,
-                startedAt: startedAt,
-                micFrames: snapshot.micFrames,
-                appFrames: snapshot.appFrames,
-                micWriteFailures: snapshot.micWriteFailures,
-                appWriteFailures: snapshot.appWriteFailures,
-                restartAttempted: captureHealthMonitor.restartsIssued > 0,
-                lastError: lastError?.diagnosticDetail ?? lastError?.localizedDescription
-            ),
-            workspace
-        )
-
-        _ = await stopRecording(context: context)
-        didFailToStartRecording = true
-        failedStartSessionID = sessionID
-        onRecordingStartFailurePresentationChanged?(true)
-    }
-
     // MARK: - Idle session prompt
 
-    /// Evaluates idleness once per monitor tick and applies the resulting effect.
-    private func evaluateIdlePrompt(recordingStartedAt: Date) async {
-        let timestamps = await recordingService.activityTimestamps()
+    /// Evaluates idleness once per snapshot and applies the resulting effect.
+    private func evaluateIdlePrompt(_ recording: RecordingSnapshot) {
+        let timestamps = recording.activityTimestamps
         let now = Date()
         var userInput: Date?
         if idlePromptSettings.watchUserInput, let seconds = userInputIdleProvider.secondsSinceLastInput() {
@@ -1243,14 +631,14 @@ final class NewSessionViewModel {
             appAudio: timestamps.app,
             micAudio: timestamps.mic,
             userInput: userInput,
-            resumedAt: resumedAt
+            resumedAt: recording.lastResumedAt
         )
 
         let effect = idlePromptMachine.update(
             now: now,
             snapshot: snapshot,
             settings: idlePromptSettings,
-            recordingStartedAt: recordingStartedAt,
+            recordingStartedAt: recording.startedAt ?? now,
             isApplicable: isIdlePromptApplicable
         )
 
@@ -1266,7 +654,7 @@ final class NewSessionViewModel {
         case .autoStop:
             isIdlePromptVisible = false
             onIdlePromptPresentationChanged?(false)
-            await stopFromIdlePrompt()
+            Task { await self.stopFromIdlePrompt() }
         }
     }
 
@@ -1294,53 +682,12 @@ final class NewSessionViewModel {
     /// Injected by the composition layer to stop the recording through the normal path.
     var onIdlePromptStopRequested: (() async -> Void)?
 
-    private func startRecordingAttempt(
-        in workspace: Workspace,
-        micDeviceID: AudioDeviceID?,
-        preferredMicDeviceUID: String?,
-        captureDisplayID: CGDirectDisplayID?,
-        capturedAppName: String?,
-        appProcessID: pid_t?,
-        title: String?
-    ) async throws -> UUID {
-        try Task.checkCancellation()
-        let liveSession = LiveRecordingSession()
-        let audioSyncFlags = audioSyncConfig.snapshot()
-        do {
-            let id = try await recordingService.startRecording(
-                in: workspace,
-                micDeviceID: micDeviceID,
-                preferredMicDeviceUID: preferredMicDeviceUID,
-                captureDisplayID: captureDisplayID,
-                capturedAppName: capturedAppName,
-                appProcessID: appProcessID,
-                title: title,
-                liveAudioContinuation: liveSession.audio.continuation,
-                liveAudioClock: liveSession.clock,
-                audioSyncFlags: audioSyncFlags
-            )
-            activeAudioSyncFlags = audioSyncFlags
-            liveRecordingSession = liveSession
-            return id
-        } catch {
-            liveSession.finish()
-            throw error
-        }
-    }
-
     private func refreshAvailableDisplays() async {
         guard screenRecordingPermissionGranted else {
             recordScreen = false
             return
         }
         await screenCaptureService.refreshAvailableDisplays()
-    }
-
-    private func retargetRecordingMicIfNeeded(desiredDeviceUID: String?) async {
-        guard await recordingService.isRecording() else {
-            return
-        }
-        await recordingService.retargetMic(desiredDeviceUID: desiredDeviceUID)
     }
 
     private func connectLiveRecordingSession(_ session: LiveRecordingSession, workspace: Workspace, context: ModelContext) {
@@ -1378,15 +725,6 @@ final class NewSessionViewModel {
                 self.persistLiveTranscriptSegment(segment, context: context)
             }
         }
-    }
-
-    private func drainLiveRecordingSession() async -> LiveSessionResult {
-        guard let session = liveRecordingSession else { return LiveSessionResult(segments: []) }
-        let result = await session.drainTranscription(using: liveTranscriptionService)
-        if liveRecordingSession?.generation == session.generation {
-            liveRecordingSession = nil
-        }
-        return result
     }
 
     private func persistLiveTranscriptSegment(_ segment: TranscriptSegment, context: ModelContext) {

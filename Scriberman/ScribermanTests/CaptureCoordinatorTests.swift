@@ -5,110 +5,138 @@ import SwiftData
 import Testing
 @testable import Scriberman
 
+/// The capture coordinator over the fake Recording service and a stub participant.
 @MainActor
+@Suite(.timeLimit(.minutes(1)))
 struct CaptureCoordinatorTests {
-    private struct Fixture {
+    @MainActor
+    struct Fixture {
+        let recordingService: FakeRecordingService
+        let participant: StubRecordingParticipant
         let workspaceService: MockWorkspaceService
-        let recordingService: MockRecordingService
-        let audioDeviceService: MockAudioDeviceService
-        let appAudioService: MockAppAudioService
-        let screenCaptureService: MockScreenCaptureService
         let permissionService: MockPermissionService
         let menuBarSettings: MenuBarSettings
-        let viewModel: NewSessionViewModel
         let coordinator: CaptureCoordinator
-        let container: ModelContainer
         let context: ModelContext
         let readiness: ReadinessState
         let cleanup: () -> Void
+
+        @discardableResult
+        func start(_ choice: CaptureChoice = CaptureChoice(title: "Call"), origin: CaptureCoordinator.StartOrigin = .window) async throws -> CaptureStart {
+            try await coordinator.start(choice, origin: origin, context: context).get()
+        }
     }
 
     @MainActor
-    private final class ReadinessState {
+    final class ReadinessState {
         var modelsReady = true
         var discardedPendingSessions = 0
     }
 
-    private func makeFixture(transcriber: any LiveTranscribing = IdleLiveTranscriber()) throws -> Fixture {
+    static func makeFixture() throws -> Fixture {
+        let recordingService = FakeRecordingService()
+        let participant = StubRecordingParticipant()
         let workspaceService = MockWorkspaceService()
-        let recordingService = MockRecordingService()
-        let audioDeviceService = MockAudioDeviceService()
-        let appAudioService = MockAppAudioService()
-        let screenCaptureService = MockScreenCaptureService()
         let permissionService = MockPermissionService()
         permissionService.micStatus = .granted
-        permissionService.screenRecordingStatus = .granted
         let suiteName = "CaptureCoordinatorTests-\(UUID().uuidString)"
         let userDefaults = try #require(UserDefaults(suiteName: suiteName))
-        let workspace = Workspace(rootURL: URL(fileURLWithPath: "/tmp/workspace"))
-        workspaceService.requireWritableResult = .success(workspace)
-        workspaceService.currentWorkspaceResult = workspace
-
+        workspaceService.requireWritableResult = .success(participant.workspace)
         let container = try ModelContainer(
             for: RecordingSession.self, ImportedSession.self, RecordingTranscriptSegment.self, RecordingTag.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
-        let context = ModelContext(container)
         recordingService.persistsSessionsIn = container
-        recordingService.isRecordingOverride = true
-
-        let viewModel = NewSessionViewModel(
-            workspaceService: workspaceService,
-            recordingService: recordingService,
-            audioDeviceService: audioDeviceService,
-            appAudioService: appAudioService,
-            screenCaptureService: screenCaptureService,
-            permissionService: permissionService,
-            userDefaults: userDefaults,
-            liveTranscriptionService: transcriber,
-            audioSyncConfig: AudioSyncConfig(store: userDefaults)
-        )
         let menuBarSettings = MenuBarSettings(userDefaults: userDefaults)
-        viewModel.menuBarSettings = menuBarSettings
         let readiness = ReadinessState()
         let coordinator = CaptureCoordinator(
-            viewModel: viewModel,
+            recordingService: recordingService,
+            participant: participant,
             workspaceService: workspaceService,
             permissionService: permissionService,
             menuBarSettings: menuBarSettings,
             modelsReady: { readiness.modelsReady }
         )
         coordinator.discardPendingSession = { readiness.discardedPendingSessions += 1 }
-
         return Fixture(
-            workspaceService: workspaceService,
             recordingService: recordingService,
-            audioDeviceService: audioDeviceService,
-            appAudioService: appAudioService,
-            screenCaptureService: screenCaptureService,
+            participant: participant,
+            workspaceService: workspaceService,
             permissionService: permissionService,
             menuBarSettings: menuBarSettings,
-            viewModel: viewModel,
             coordinator: coordinator,
-            container: container,
-            context: context,
+            context: ModelContext(container),
             readiness: readiness,
             cleanup: { userDefaults.removePersistentDomain(forName: suiteName) }
         )
     }
+
+    private func makeFixture() throws -> Fixture { try Self.makeFixture() }
+
+    /// Waits for `condition`, which a snapshot the coordinator has not read yet makes true.
+    static func eventually(_ condition: () -> Bool) async -> Bool {
+        for _ in 0..<10_000 {
+            if condition() { return true }
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        return condition()
+    }
+
+    // MARK: - Starting
 
     @Test
     func aStartRecordsTheChosenSessionAndReportsItAsCurrent() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
 
-        let result = await fixture.coordinator.start(
-            CaptureChoice(title: "Standup"),
-            origin: .window,
-            context: fixture.context
-        )
+        let started = try await fixture.start(CaptureChoice(title: "Standup"))
 
-        let started = try result.get()
         #expect(started.session.title == "Standup")
         #expect(fixture.coordinator.phase == .recording)
         #expect(fixture.coordinator.current?.id == started.session.id)
         #expect(fixture.coordinator.current?.title == "Standup")
+        #expect(fixture.recordingService.requests.map(\.title) == ["Standup"])
+        #expect(fixture.participant.started == [started.session.id])
     }
+
+    @Test
+    func theCurrentSessionStartsWhenCaptureStarted() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+
+        try await fixture.start()
+
+        #expect(fixture.coordinator.current?.startedAt == fixture.recordingService.snapshot.startedAt)
+    }
+
+    @Test
+    func theServicesStartErrorGoesToTheParticipantAndTheStartReportsNotStarted() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        fixture.recordingService.startError = RecordingError.noAudioAtStart
+
+        let result = await fixture.coordinator.start(CaptureChoice(title: "Call"), origin: .window, context: fixture.context)
+
+        #expect(result.refusal == .notStarted)
+        #expect(fixture.participant.notStarted.map { $0 as? RecordingError } == [.noAudioAtStart])
+        #expect(fixture.coordinator.phase == .idle)
+        #expect(fixture.coordinator.current == nil)
+    }
+
+    @Test
+    func aRequestThatCannotBeBuiltNeverReachesTheService() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        fixture.participant.requestError = WorkspaceError.notConfigured
+
+        let result = await fixture.coordinator.start(CaptureChoice(title: "Call"), origin: .window, context: fixture.context)
+
+        #expect(result.refusal == .notStarted)
+        #expect(fixture.participant.notStarted.count == 1)
+        #expect(fixture.recordingService.requests.isEmpty)
+    }
+
     // MARK: - One recording at a time
 
     @Test
@@ -122,11 +150,9 @@ struct CaptureCoordinatorTests {
         let second = Task { await coordinator.start(CaptureChoice(title: "Second"), origin: .api, context: context).outcome }
         let results = [await first.value, await second.value]
 
-        let started = results.compactMap(\.sessionID)
-        let refusals = results.compactMap(\.refusal)
-        #expect(started.count == 1)
-        #expect(refusals == [.alreadyRecording])
-        #expect(fixture.recordingService.startCalls.count == 1)
+        #expect(results.compactMap(\.sessionID).count == 1)
+        #expect(results.compactMap(\.refusal) == [.alreadyRecording])
+        #expect(fixture.recordingService.requests.count == 1)
         #expect(try fixture.context.fetch(FetchDescriptor<RecordingSession>()).count == 1)
     }
 
@@ -134,7 +160,7 @@ struct CaptureCoordinatorTests {
     func aStartWhileRecordingIsRefused() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        _ = try await fixture.coordinator.start(CaptureChoice(title: "First"), origin: .window, context: fixture.context).get()
+        try await fixture.start()
 
         let quick = await fixture.coordinator.quickStart(origin: .menuBar, context: fixture.context)
         let api = await fixture.coordinator.start(CaptureChoice(title: "Second"), origin: .api, context: fixture.context)
@@ -142,33 +168,63 @@ struct CaptureCoordinatorTests {
         #expect(quick.refusal == .alreadyRecording)
         #expect(api.refusal == .alreadyRecording)
         #expect(fixture.readiness.discardedPendingSessions == 0)
-        #expect(fixture.recordingService.startCalls.count == 1)
+        #expect(fixture.recordingService.requests.count == 1)
     }
 
     @Test
-    func aStartWhileStoppingIsRefusedAndASecondStopJoinsTheFirst() async throws {
-        let transcriber = GatedStopLiveTranscriber()
-        let fixture = try makeFixture(transcriber: transcriber)
+    func aStartWhileTheTranscriptIsSavedIsRefusedAndASecondStopJoinsTheFirst() async throws {
+        let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        let started = try await fixture.coordinator.start(CaptureChoice(title: "Call"), origin: .window, context: fixture.context).get()
-        await transcriber.waitUntilStarted()
+        let gate = AsyncGate()
+        fixture.participant.endGate = gate
+        let started = try await fixture.start()
 
-        let firstStop = Task { await fixture.coordinator.stop(context: fixture.context)?.id }
-        await transcriber.waitUntilStopping()
-        #expect(fixture.coordinator.phase == .stopping)
-        #expect(fixture.coordinator.current?.id == started.session.id)
+        let coordinator = fixture.coordinator
+        let context = fixture.context
+        let firstStop = Task { await coordinator.stop(context: context)?.id }
+        await gate.waitUntilHolding()
+        #expect(coordinator.phase == .stopping)
+        #expect(coordinator.current?.id == started.session.id)
 
-        let refused = await fixture.coordinator.start(CaptureChoice(title: "Next"), origin: .api, context: fixture.context)
-        let secondStop = Task { await fixture.coordinator.stop(context: fixture.context)?.id }
-        await Task.yield()
-        await transcriber.releaseStop()
+        let refused = await coordinator.start(CaptureChoice(title: "Next"), origin: .api, context: context)
+        let secondStop = Task { await coordinator.stop(context: context)?.id }
+        await gate.open()
 
         #expect(refused.refusal == .alreadyRecording)
         #expect(await firstStop.value == started.session.id)
         #expect(await secondStop.value == started.session.id)
+        #expect(coordinator.phase == .idle)
+        #expect(coordinator.current == nil)
+        #expect(fixture.recordingService.requests.count == 1)
+    }
+
+    // MARK: - Stopping
+
+    @Test
+    func aStopReturnsTheSessionItsEndingNamesAndTheParticipantSavesToIt() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let started = try await fixture.start()
+
+        let stopped = await fixture.coordinator.stop(context: fixture.context)
+
+        #expect(stopped?.id == started.session.id)
+        #expect(fixture.participant.endedSessionIDs == [started.session.id])
+        #expect(fixture.participant.failedSessionIDs.isEmpty)
         #expect(fixture.coordinator.phase == .idle)
         #expect(fixture.coordinator.current == nil)
-        #expect(fixture.recordingService.startCalls.count == 1)
+    }
+
+    @Test
+    func theEndingsCaptureErrorReachesTheParticipant() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        fixture.recordingService.pendingError = .captureInterrupted(detail: "stream stopped")
+
+        _ = await fixture.coordinator.stop(context: fixture.context)
+
+        #expect(fixture.participant.endedErrors == [.captureInterrupted(detail: "stream stopped")])
     }
 
     @Test
@@ -178,59 +234,132 @@ struct CaptureCoordinatorTests {
 
         #expect(await fixture.coordinator.stop(context: fixture.context) == nil)
         #expect(fixture.coordinator.phase == .idle)
+        #expect(fixture.participant.endedSessionIDs.isEmpty)
     }
 
-    // MARK: - Selections
-
     @Test
-    func aStartRecordsItsOwnChoiceAndLeavesTheWindowSelectionsAlone() async throws {
+    func aStopWhileTheServiceStartsCancelsTheStart() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        let windowMic = AudioInputDevice(id: 1, uid: "mic-window", name: "Window Mic")
-        let apiMic = AudioInputDevice(id: 2, uid: "mic-api", name: "API Mic")
-        let windowApp = CapturedApp(bundleID: "com.example.window", name: "Window App", pid: 10, icon: nil)
-        let apiApp = CapturedApp(bundleID: "com.example.api", name: "API App", pid: 20, icon: nil)
-        fixture.audioDeviceService.availableDevices = [windowMic, apiMic]
-        fixture.appAudioService.runningApps = [windowApp, apiApp]
-        fixture.viewModel.selectedDevice = windowMic
-        fixture.viewModel.selectApp(windowApp)
+        let gate = AsyncGate()
+        fixture.recordingService.startGate = gate
+        let coordinator = fixture.coordinator
+        let context = fixture.context
+        let start = Task { await coordinator.start(CaptureChoice(title: "Call"), origin: .window, context: context).refusal }
+        await gate.waitUntilHolding()
+        #expect(coordinator.phase == .starting)
 
-        let started = try await fixture.coordinator.start(
-            CaptureChoice(title: "API", microphone: apiMic, app: apiApp),
-            origin: .api,
-            context: fixture.context
-        ).get()
+        #expect(await coordinator.stop(context: context) == nil)
 
-        let call = try #require(fixture.recordingService.startCalls.first)
-        #expect(call.micDeviceID == 2)
-        #expect(call.appProcessID == 20)
-        #expect(call.title == "API")
-        #expect(started.capture == CaptureSources(microphoneUID: "mic-api", appBundleID: "com.example.api", displayID: nil))
-        #expect(fixture.viewModel.selectedDevice == windowMic)
-        #expect(fixture.viewModel.selectedApp == windowApp)
+        #expect(await start.value == .notStarted)
+        #expect(fixture.participant.notStarted.map { $0 is CancellationError } == [true])
+        #expect(coordinator.phase == .idle)
     }
 
     @Test
-    func aWindowStartRecordsTheWindowSelections() async throws {
+    func aStopWhileTheStartIsPreparedKeepsItFromReachingTheService() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let gate = AsyncGate()
+        fixture.participant.requestGate = gate
+        let coordinator = fixture.coordinator
+        let context = fixture.context
+        let start = Task { await coordinator.start(CaptureChoice(title: "Call"), origin: .window, context: context).refusal }
+        await gate.waitUntilHolding()
+        #expect(coordinator.phase == .starting)
+
+        #expect(await coordinator.stop(context: context) == nil)
+        await gate.open()
+
+        #expect(await start.value == .notStarted)
+        #expect(fixture.recordingService.requests.isEmpty)
+        #expect(coordinator.phase == .idle)
+    }
+
+    // MARK: - Fail-stop
+
+    @Test
+    func aFailStopSavesTheTranscriptThenShowsTheFailure() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let gate = AsyncGate()
+        fixture.participant.endGate = gate
+        let started = try await fixture.start()
+
+        await fixture.recordingService.failStop()
+        await gate.waitUntilHolding()
+        #expect(fixture.coordinator.phase == .stopping)
+        await gate.open()
+
+        #expect(await Self.eventually { fixture.participant.log == ["ended", "failed"] })
+        #expect(fixture.participant.endedSessionIDs == [started.session.id])
+        #expect(fixture.participant.failedSessionIDs == [started.session.id])
+        #expect(fixture.coordinator.phase == .idle)
+    }
+
+    // MARK: - Snapshot
+
+    @Test
+    func phaseElapsedLevelsAndMicrophoneComeFromTheLatestSnapshot() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        let device = CapturedMicDevice(uid: "mic-desk", name: "Desk Mic", isSystemDefault: false)
+
+        fixture.recordingService.update {
+            $0.elapsed = 12.7
+            $0.levels = RecordingLevels(mic: 0.6, app: 0.3)
+            $0.capturedMicrophone = .capturing(device)
+        }
+
+        #expect(await Self.eventually { fixture.coordinator.elapsedTime == 12 })
+        #expect(fixture.coordinator.meterLevels.mic == 0.6)
+        #expect(fixture.coordinator.meterLevels.app == 0.3)
+        #expect(fixture.coordinator.capturedMicrophone == .capturing(device))
+        #expect(fixture.coordinator.hasCapturedMicrophone)
+    }
+
+    @Test
+    func aSwitchKeepsTheCapturedFlagAndANewRecordingClearsIt() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        let device = CapturedMicDevice(uid: "mic-desk", name: "Desk Mic", isSystemDefault: false)
+        fixture.recordingService.update { $0.capturedMicrophone = .capturing(device) }
+        #expect(await Self.eventually { fixture.coordinator.hasCapturedMicrophone })
+
+        fixture.recordingService.update { $0.capturedMicrophone = .switching }
+        #expect(await Self.eventually { fixture.coordinator.capturedMicrophone == .switching })
+        #expect(fixture.coordinator.hasCapturedMicrophone)
+
+        _ = await fixture.coordinator.stop(context: fixture.context)
+        try await fixture.start()
+        #expect(!fixture.coordinator.hasCapturedMicrophone)
+        #expect(fixture.coordinator.capturedMicrophone == nil)
+    }
+
+    @Test
+    func theParticipantSeesTheSnapshotsOfTheRecordingUnderWay() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+
+        fixture.recordingService.update { $0.elapsed = 3 }
+
+        #expect(await Self.eventually { fixture.participant.snapshots.last?.elapsed == 3 })
+        #expect(fixture.participant.snapshots.allSatisfy { $0.phase == .recording })
+    }
+
+    @Test
+    func aMicrophoneChoiceIsSentToTheService() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
         let mic = AudioInputDevice(id: 3, uid: "mic-desk", name: "Desk Mic")
-        let app = CapturedApp(bundleID: "com.example.call", name: "Call", pid: 30, icon: nil)
-        fixture.audioDeviceService.availableDevices = [mic]
-        fixture.appAudioService.runningApps = [app]
-        fixture.viewModel.selectedDevice = mic
-        fixture.viewModel.selectApp(app)
 
-        let started = try await fixture.coordinator.start(
-            fixture.viewModel.windowChoice(title: "Window"),
-            origin: .window,
-            context: fixture.context
-        ).get()
+        await fixture.coordinator.retargetMic(mic)
+        await fixture.coordinator.retargetMic(nil)
 
-        let call = try #require(fixture.recordingService.startCalls.first)
-        #expect(call.micDeviceID == 3)
-        #expect(call.appProcessID == 30)
-        #expect(started.capture == CaptureSources(microphoneUID: "mic-desk", appBundleID: "com.example.call", displayID: nil))
+        #expect(fixture.recordingService.retargets == [mic, nil])
     }
 
     // MARK: - Readiness
@@ -244,7 +373,7 @@ struct CaptureCoordinatorTests {
         let result = await fixture.coordinator.start(CaptureChoice(title: "API"), origin: .api, context: fixture.context)
 
         #expect(result.refusal == .modelsMissing)
-        #expect(fixture.recordingService.startCalls.isEmpty)
+        #expect(fixture.recordingService.requests.isEmpty)
         #expect(fixture.coordinator.phase == .idle)
     }
 
@@ -257,7 +386,7 @@ struct CaptureCoordinatorTests {
         let result = await fixture.coordinator.start(CaptureChoice(title: "API"), origin: .api, context: fixture.context)
 
         #expect(result.refusal == .workspaceUnavailable)
-        #expect(fixture.recordingService.startCalls.isEmpty)
+        #expect(fixture.recordingService.requests.isEmpty)
     }
 
     @Test
@@ -269,7 +398,7 @@ struct CaptureCoordinatorTests {
         let result = await fixture.coordinator.start(CaptureChoice(title: "API"), origin: .api, context: fixture.context)
 
         #expect(result.refusal == .permissionMissing)
-        #expect(fixture.recordingService.startCalls.isEmpty)
+        #expect(fixture.recordingService.requests.isEmpty)
     }
 
     @Test
@@ -278,14 +407,14 @@ struct CaptureCoordinatorTests {
         defer { fixture.cleanup() }
         fixture.readiness.modelsReady = false
 
-        _ = try await fixture.coordinator.start(CaptureChoice(title: "Window"), origin: .window, context: fixture.context).get()
+        try await fixture.start(origin: .window)
         _ = await fixture.coordinator.stop(context: fixture.context)
         _ = try await fixture.coordinator.quickStart(origin: .menuBar, context: fixture.context).get()
 
-        #expect(fixture.recordingService.startCalls.count == 2)
+        #expect(fixture.recordingService.requests.count == 2)
     }
 
-    // MARK: - Fallback report
+    // MARK: - What was captured
 
     @Test
     func theStartReportsMicrophoneOnlyWhenAppAudioFallsBack() async throws {
@@ -293,18 +422,25 @@ struct CaptureCoordinatorTests {
         defer { fixture.cleanup() }
         let mic = AudioInputDevice(id: 4, uid: "mic-usb", name: "USB Mic")
         let app = CapturedApp(bundleID: "com.example.call", name: "Call", pid: 40, icon: nil)
-        fixture.audioDeviceService.availableDevices = [mic]
-        fixture.appAudioService.runningApps = [app]
-        fixture.recordingService.startThrowSequence = [.failedToStart("tap")]
+        fixture.recordingService.startFallsBackToMicOnly = true
 
-        let started = try await fixture.coordinator.start(
-            CaptureChoice(title: "API", microphone: mic, app: app),
-            origin: .api,
-            context: fixture.context
-        ).get()
+        let started = try await fixture.start(CaptureChoice(title: "API", microphone: mic, app: app), origin: .api)
 
         #expect(started.capture == CaptureSources(microphoneUID: "mic-usb", appBundleID: nil, displayID: nil))
-        #expect(fixture.recordingService.startCalls.last?.appProcessID == nil)
+        #expect(fixture.recordingService.requests.map(\.app?.processID) == [40])
+    }
+
+    @Test
+    func theStartReportsTheChosenMicrophoneAndApp() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let mic = AudioInputDevice(id: 4, uid: "mic-usb", name: "USB Mic")
+        let app = CapturedApp(bundleID: "com.example.call", name: "Call", pid: 40, icon: nil)
+
+        let started = try await fixture.start(CaptureChoice(title: "API", microphone: mic, app: app), origin: .api)
+
+        #expect(started.capture == CaptureSources(microphoneUID: "mic-usb", appBundleID: "com.example.call", displayID: nil))
+        #expect(fixture.coordinator.current?.capture == started.capture)
     }
 
     @Test
@@ -312,14 +448,9 @@ struct CaptureCoordinatorTests {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
         let mic = AudioInputDevice(id: 5, uid: "mic-gone", name: "Gone Mic")
-        fixture.audioDeviceService.availableDevices = [mic]
-        fixture.recordingService.startThrowSequence = [.failedToStart("device")]
+        fixture.recordingService.startFallsBackToDefaultMic = true
 
-        let started = try await fixture.coordinator.start(
-            CaptureChoice(title: "API", microphone: mic),
-            origin: .api,
-            context: fixture.context
-        ).get()
+        let started = try await fixture.start(CaptureChoice(title: "API", microphone: mic), origin: .api)
 
         #expect(started.capture == CaptureSources(microphoneUID: nil, appBundleID: nil, displayID: nil))
     }
@@ -328,15 +459,11 @@ struct CaptureCoordinatorTests {
     func theStartReportsNoScreenWhenScreenCaptureDoesNotStart() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        fixture.recordingService.screenCaptureActiveOverride = false
+        fixture.recordingService.screenCaptured = false
 
-        let started = try await fixture.coordinator.start(
-            CaptureChoice(title: "API", displayID: 77),
-            origin: .api,
-            context: fixture.context
-        ).get()
+        let started = try await fixture.start(CaptureChoice(title: "API", displayID: 77), origin: .api)
 
-        #expect(fixture.recordingService.startCalls.first?.captureDisplayID == 77)
+        #expect(fixture.recordingService.requests.first?.displayID == 77)
         #expect(started.capture.displayID == nil)
     }
 
@@ -345,11 +472,7 @@ struct CaptureCoordinatorTests {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
 
-        let started = try await fixture.coordinator.start(
-            CaptureChoice(title: "API", displayID: 77),
-            origin: .api,
-            context: fixture.context
-        ).get()
+        let started = try await fixture.start(CaptureChoice(title: "API", displayID: 77), origin: .api)
 
         #expect(started.capture.displayID == 77)
     }
@@ -364,11 +487,7 @@ struct CaptureCoordinatorTests {
         fixture.context.insert(tag)
         try fixture.context.save()
 
-        let started = try await fixture.coordinator.start(
-            CaptureChoice(title: "Tagged", tagIDs: [tag.id]),
-            origin: .api,
-            context: fixture.context
-        ).get()
+        let started = try await fixture.start(CaptureChoice(title: "Tagged", tagIDs: [tag.id]), origin: .api)
 
         #expect(started.session.tags.map(\.id) == [tag.id])
         #expect(fixture.coordinator.current?.tagIDs == [tag.id])
@@ -377,62 +496,139 @@ struct CaptureCoordinatorTests {
     // MARK: - Quick start
 
     @Test
-    func quickStartRecordsTheLastUsedMicrophoneAndAppUnderTheDefaultTitle() async throws {
+    func quickStartDiscardsThePendingSessionAndRecordsTheLastUsedMicrophoneAndAppUnderTheDefaultTitle() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        let mic = AudioInputDevice(id: 6, uid: "mic-last", name: "Last Mic")
-        let app = CapturedApp(bundleID: "com.example.last", name: "Last App", pid: 60, icon: nil)
-        fixture.audioDeviceService.availableDevices = [mic]
-        fixture.appAudioService.runningApps = [app]
         fixture.menuBarSettings.lastUsedMicUID = "mic-last"
         fixture.menuBarSettings.lastUsedAppBundleID = "com.example.last"
 
         let started = try await fixture.coordinator.quickStart(origin: .menuBar, context: fixture.context).get()
 
         #expect(fixture.readiness.discardedPendingSessions == 1)
-        #expect(fixture.appAudioService.refreshCalls > 0)
-        let call = try #require(fixture.recordingService.startCalls.first)
-        #expect(call.micDeviceID == 6)
-        #expect(call.appProcessID == 60)
-        #expect(call.capturedAppName == "Last App")
-        #expect(call.captureDisplayID == nil)
-        #expect(call.title == "Untitled Session")
+        let asked = try #require(fixture.participant.quickStartChoices.first)
+        #expect(asked.micDeviceUID == "mic-last")
+        #expect(asked.appBundleID == "com.example.last")
+        #expect(asked.title == "Untitled Session")
         #expect(started.session.title == "Untitled Session")
-        #expect(started.capture == CaptureSources(microphoneUID: "mic-last", appBundleID: "com.example.last", displayID: nil))
-    }
-
-    /// The last-used mic is absent: the recording starts on the system default as before, carries
-    /// the absent mic as its preference, and the saved choice is not overwritten by the fallback.
-    @Test
-    func quickStartWhileTheLastUsedMicIsAbsentKeepsAndCarriesThePreference() async throws {
-        let fixture = try makeFixture()
-        defer { fixture.cleanup() }
-        let builtIn = AudioInputDevice(id: 1, uid: "builtin", name: "Built-in Mic")
-        fixture.audioDeviceService.availableDevices = [builtIn]
-        fixture.audioDeviceService.selectedDevice = builtIn
-        fixture.audioDeviceService.preferredDeviceUID = "airpods"
-        fixture.menuBarSettings.lastUsedMicUID = "airpods"
-
-        _ = try await fixture.coordinator.quickStart(origin: .menuBar, context: fixture.context).get()
-
-        let call = try #require(fixture.recordingService.startCalls.first)
-        #expect(call.micDeviceID == nil)
-        #expect(call.preferredMicDeviceUID == "airpods")
-        #expect(fixture.audioDeviceService.preferredDeviceUID == "airpods")
-        #expect(fixture.menuBarSettings.lastUsedMicUID == "airpods")
+        #expect(fixture.recordingService.requests.first?.microphone?.uid == "mic-last")
     }
 
     @Test
-    func quickStartWithNoLastUsedSelectionsRecordsTheDefaultMicrophoneAlone() async throws {
+    func anAPIQuickStartIsCheckedForReadiness() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
-        fixture.appAudioService.runningApps = [CapturedApp(bundleID: "com.example.other", name: "Other", pid: 70, icon: nil)]
+        fixture.readiness.modelsReady = false
 
-        _ = try await fixture.coordinator.quickStart(origin: .menuBar, context: fixture.context).get()
+        let result = await fixture.coordinator.quickStart(origin: .api, context: fixture.context)
 
-        let call = try #require(fixture.recordingService.startCalls.first)
-        #expect(call.micDeviceID == nil)
-        #expect(call.appProcessID == nil)
+        #expect(result.refusal == .modelsMissing)
+        #expect(fixture.recordingService.requests.isEmpty)
+    }
+
+    // MARK: - Observation
+
+    /// Changes the levels and waits until the coordinator has read each one, so a negative
+    /// assertion afterwards cannot pass because no snapshot was read.
+    private func confirmSnapshots(_ fixture: Fixture, passes: Int = 5) async {
+        for pass in 1...passes {
+            let mic = Float(pass) / 10
+            let app = Float(pass) / 20
+            fixture.recordingService.update { $0.levels = RecordingLevels(mic: mic, app: app) }
+            let levels = fixture.coordinator.meterLevels
+            #expect(await Self.eventually { levels.mic == mic && levels.app == app })
+        }
+    }
+
+    @Test
+    func levelChangesNotifyNoReaderOfTheCoordinator() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        let coordinator = fixture.coordinator
+        let readers = ObservationCounter {
+            _ = coordinator.phase
+            _ = coordinator.current
+            _ = coordinator.elapsedTime
+            _ = coordinator.capturedMicrophone
+            _ = coordinator.hasCapturedMicrophone
+            _ = coordinator.resumeFailureMessage
+        }
+
+        await confirmSnapshots(fixture)
+
+        #expect(readers.count == 0)
+    }
+
+    @Test
+    func startAndStopNotifyReadersOfThePhase() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let phaseReaders = ObservationCounter { _ = fixture.coordinator.phase }
+
+        try await fixture.start()
+        #expect(phaseReaders.count >= 1)
+        let afterStart = phaseReaders.count
+        _ = await fixture.coordinator.stop(context: fixture.context)
+
+        #expect(phaseReaders.count > afterStart)
+        #expect(fixture.coordinator.phase == .idle)
+    }
+
+    @Test
+    func elapsedTimeNotifiesReadersOnlyWhenTheWholeSecondChanges() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        let elapsedReaders = ObservationCounter { _ = fixture.coordinator.elapsedTime }
+
+        fixture.recordingService.update { $0.elapsed = 0.4 }
+        await confirmSnapshots(fixture)
+        fixture.recordingService.update { $0.elapsed = 0.9 }
+        await confirmSnapshots(fixture)
+
+        #expect(elapsedReaders.count == 0)
+        #expect(fixture.coordinator.elapsedTime == 0)
+
+        fixture.recordingService.update { $0.elapsed = 1.1 }
+        #expect(await Self.eventually { fixture.coordinator.elapsedTime == 1 })
+        #expect(elapsedReaders.count >= 1)
+    }
+
+    @Test
+    func aSecondRecordingsElapsedTimeStartsFromZero() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        try await fixture.start()
+        fixture.recordingService.update { $0.elapsed = 90 }
+        #expect(await Self.eventually { fixture.coordinator.elapsedTime == 90 })
+        _ = await fixture.coordinator.stop(context: fixture.context)
+
+        try await fixture.start()
+
+        #expect(fixture.coordinator.elapsedTime == 0)
+    }
+
+    // MARK: - Recording timer
+
+    @Test
+    func theRecordingTimerShowsElapsedTimeWhileRecording() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let session = RecordingSession(createdAt: .now, duration: 3_600, micAudioURL: "/tmp/mic.wav", title: "Saved", status: .recording)
+        try await fixture.start()
+        fixture.recordingService.update { $0.elapsed = 42 }
+        #expect(await Self.eventually { fixture.coordinator.elapsedTime == 42 })
+
+        #expect(RecordingTimerView.displayedDuration(coordinator: fixture.coordinator, session: session) == 42)
+    }
+
+    @Test
+    func theRecordingTimerShowsTheSavedDurationWhenNotRecording() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let session = RecordingSession(createdAt: .now, duration: 125, micAudioURL: "/tmp/mic.wav", title: "Saved", status: .done)
+
+        #expect(RecordingTimerView.displayedDuration(coordinator: fixture.coordinator, session: session) == 125)
     }
 }
 
@@ -505,5 +701,27 @@ actor IdleLiveTranscriber: LiveTranscribing {
     func stop() async -> LiveSessionResult {
         results?.finish()
         return LiveSessionResult(segments: [])
+    }
+}
+
+/// Counts how often observers of one value are told it changed. `withObservationTracking`
+/// fires once per registration, so the counter re-arms after every notification.
+@MainActor
+final class ObservationCounter {
+    private(set) var count = 0
+    private let read: @MainActor () -> Void
+
+    init(_ read: @escaping @MainActor () -> Void) {
+        self.read = read
+        arm()
+    }
+
+    private func arm() {
+        withObservationTracking {
+            read()
+        } onChange: { [weak self] in
+            MainActor.assumeIsolated { self?.count += 1 }
+            Task { @MainActor in self?.arm() }
+        }
     }
 }

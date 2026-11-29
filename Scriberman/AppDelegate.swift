@@ -286,16 +286,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
 
-        switch appState.newSessionViewModel.state {
-        case .idle:
+        let coordinator = appState.captureCoordinator
+        switch coordinator.phase {
+        case .idle, .starting:
             appState.audioDeviceService.refreshDevices()
             appState.appAudioService.refreshRunningApps()
             addIdleItems(to: menu)
-        case .recording:
+        case .recording, .paused, .stopping:
             for item in Self.recordingMenuItems(
-                duration: appState.newSessionViewModel.elapsedTime,
-                isPaused: appState.newSessionViewModel.isPaused,
-                canPauseOrResume: appState.captureCoordinator.phase.canPauseOrResume,
+                duration: coordinator.elapsedTime,
+                isPaused: coordinator.phase == .paused,
+                canPauseOrResume: coordinator.phase.canPauseOrResume,
                 target: self
             ) {
                 menu.addItem(item)
@@ -564,18 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func performWakeCleanup() {
-        if let wakeCleanupHandler {
-            wakeCleanupHandler()
-            return
-        }
-
-        guard let appState else {
-            return
-        }
-
-        if case .recording = appState.newSessionViewModel.state {
-            appState.newSessionViewModel.reset()
-        }
+        wakeCleanupHandler?()
     }
 
     private func isRecordingForLifecycle() -> Bool {
@@ -587,11 +577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return false
         }
 
-        if case .recording = appState.newSessionViewModel.state {
-            return true
-        }
-
-        return false
+        return appState.captureCoordinator.hasRecording
     }
 
     /// Connects the idle prompt's presentation and actions to the floating panel. Called
