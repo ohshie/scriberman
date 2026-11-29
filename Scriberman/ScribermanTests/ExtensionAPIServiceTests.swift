@@ -53,6 +53,7 @@ struct ExtensionAPIServiceTests {
     @Test("With the API off nothing listens")
     func offByDefault() async throws {
         let settings = makeSettings()
+        try settings.setPort(try await freePort())
         let service = makeService(settings)
         await service.apply()
         #expect(service.state == .stopped)
