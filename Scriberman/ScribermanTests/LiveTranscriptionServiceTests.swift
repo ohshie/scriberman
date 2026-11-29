@@ -150,7 +150,9 @@ struct LiveTranscriptionServiceTests {
         #expect(loads.asrProcessors == [.gpu, .neuralEngine])
     }
 
-    @Test
+    // Waits on the load itself, not a deadline: at the start of a full run the main actor can be
+    // held for seconds by other suites.
+    @Test(.timeLimit(.minutes(1)))
     func concurrentPrepareAndStartLoadModelsOnce() async throws {
         let gate = LoadGate()
         let loads = FakeModelLoads(gate: gate)
@@ -158,7 +160,7 @@ struct LiveTranscriptionServiceTests {
         let workspace = makeWorkspace()
 
         let warmup = Task { await service.prepare(workspace: workspace) }
-        #expect(await loads.waitForAsrLoads(1))
+        await loads.waitForAsrLoads(1)
         let (_, continuation) = AsyncStream<TranscriptSegment>.makeStream()
         let start = Task { try await service.start(workspace: workspace, resultContinuation: continuation) }
         try await Task.sleep(for: .milliseconds(100))
@@ -2289,6 +2291,7 @@ private final class FakeModelLoads: @unchecked Sendable {
     private var voiceprintFailures = 0
     private var asrFailures = 0
     private var vadFailures = 0
+    private var asrLoadWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
 
     init(gate: LoadGate? = nil) {
         self.gate = gate
@@ -2314,12 +2317,16 @@ private final class FakeModelLoads: @unchecked Sendable {
     var turnDiarizers: [SampleRecordingDiarizer] { locked { diarizers } }
     var voiceprintLoadCount: Int { locked { voiceprintLoads } }
 
-    func waitForAsrLoads(_ count: Int) async -> Bool {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while asrLoadCount < count, ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(5))
+    /// Returns once `count` ASR loads have started.
+    func waitForAsrLoads(_ count: Int) async {
+        await withCheckedContinuation { continuation in
+            let reached = locked {
+                guard asrLoads < count else { return true }
+                asrLoadWaiters.append((count, continuation))
+                return false
+            }
+            if reached { continuation.resume() }
         }
-        return asrLoadCount >= count
     }
 
     func recordProcessed(threshold: Double) {
@@ -2329,13 +2336,17 @@ private final class FakeModelLoads: @unchecked Sendable {
     var loader: LiveModelLoader {
         LiveModelLoader(
             loadAsr: { _, processor in
-                let shouldFail = self.locked {
+                let (shouldFail, reached) = self.locked {
                     self.asrLoads += 1
                     self.loadedProcessors.append(processor)
-                    guard self.asrFailures > 0 else { return false }
+                    let loads = self.asrLoads
+                    let reached = self.asrLoadWaiters.filter { $0.count <= loads }.map(\.continuation)
+                    self.asrLoadWaiters.removeAll { $0.count <= loads }
+                    guard self.asrFailures > 0 else { return (false, reached) }
                     self.asrFailures -= 1
-                    return true
+                    return (true, reached)
                 }
+                reached.forEach { $0.resume() }
                 await self.gate?.wait()
                 if shouldFail { throw TestError.modelLoadFailed }
                 return AsrManager(config: ASRConfig())

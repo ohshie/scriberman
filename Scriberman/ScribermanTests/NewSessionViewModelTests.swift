@@ -7,18 +7,34 @@ import Testing
 
 @MainActor
 struct NewSessionViewModelTests {
-    private typealias Fixture = (
-        workspaceService: MockWorkspaceService,
-        recordingService: MockRecordingService,
-        audioDeviceService: MockAudioDeviceService,
-        appAudioService: MockAppAudioService,
-        permissionService: MockPermissionService,
-        menuBarSettings: MenuBarSettings,
-        viewModel: NewSessionViewModel,
-        context: ModelContext,
-        audioSyncStore: UserDefaults,
-        cleanup: () -> Void
-    )
+    @MainActor
+    private struct Fixture {
+        let workspaceService: MockWorkspaceService
+        let recordingService: FakeRecordingService
+        let audioDeviceService: MockAudioDeviceService
+        let appAudioService: MockAppAudioService
+        let permissionService: MockPermissionService
+        let menuBarSettings: MenuBarSettings
+        let viewModel: NewSessionViewModel
+        let coordinator: CaptureCoordinator
+        let context: ModelContext
+        let audioSyncStore: UserDefaults
+        let cleanup: () -> Void
+
+        var parts: (MockWorkspaceService, FakeRecordingService, MockAudioDeviceService, MockAppAudioService, MockPermissionService, MenuBarSettings, NewSessionViewModel, ModelContext, UserDefaults, () -> Void) {
+            (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, audioSyncStore, cleanup)
+        }
+
+        /// Starts a recording of the window's selections through the capture coordinator.
+        @discardableResult
+        func start(title: String) async -> RecordingSession? {
+            try? await coordinator.start(viewModel.windowChoice(title: title), origin: .window, context: context).get().session
+        }
+
+        func stop() async -> RecordingSession? {
+            await coordinator.stop(context: context)
+        }
+    }
 
     private func makeFixture(
         screenRecordingStatus: PermissionStatus = .notDetermined,
@@ -29,7 +45,7 @@ struct NewSessionViewModelTests {
         saveContext: (@MainActor (ModelContext) throws -> Void)? = nil
     ) -> Fixture {
         let workspaceService = MockWorkspaceService()
-        let recordingService = MockRecordingService()
+        let recordingService = FakeRecordingService()
         let audioDeviceService = MockAudioDeviceService()
         let appAudioService = MockAppAudioService()
         let screenCaptureService = MockScreenCaptureService()
@@ -57,24 +73,33 @@ struct NewSessionViewModelTests {
             screenCaptureService: screenCaptureService,
             permissionService: permissionService,
             userDefaults: userDefaults,
-            liveTranscriptionService: transcriber,
-            saveContext: saveContext ?? { try $0.save() },
-            audioSyncConfig: AudioSyncConfig(store: userDefaults)
+            liveTranscriptionService: transcriber ?? IdleLiveTranscriber(),
+            saveContext: saveContext ?? { try $0.save() }
         )
         let menuBarSettings = MenuBarSettings(userDefaults: userDefaults)
         viewModel.menuBarSettings = menuBarSettings
+        recordingService.persistsSessionsIn = modelContainer
+        let coordinator = CaptureCoordinator(
+            recordingService: recordingService,
+            participant: viewModel,
+            workspaceService: workspaceService,
+            permissionService: permissionService,
+            menuBarSettings: menuBarSettings,
+            modelsReady: { true }
+        )
 
-        return (
-            workspaceService,
-            recordingService,
-            audioDeviceService,
-            appAudioService,
-            permissionService,
-            menuBarSettings,
-            viewModel,
-            context,
-            userDefaults,
-            { userDefaults.removePersistentDomain(forName: userDefaultsSuiteName) }
+        return Fixture(
+            workspaceService: workspaceService,
+            recordingService: recordingService,
+            audioDeviceService: audioDeviceService,
+            appAudioService: appAudioService,
+            permissionService: permissionService,
+            menuBarSettings: menuBarSettings,
+            viewModel: viewModel,
+            coordinator: coordinator,
+            context: context,
+            audioSyncStore: userDefaults,
+            cleanup: { userDefaults.removePersistentDomain(forName: userDefaultsSuiteName) }
         )
     }
 
@@ -88,15 +113,15 @@ struct NewSessionViewModelTests {
             let recording = RecordingSession(createdAt: .now, duration: 0, micAudioURL: "/tmp/live-test.wav", title: "Live", status: .recording)
             fixture.context.insert(recording)
             try fixture.context.save()
-            fixture.recordingService.startReturns = recording.id
-            fixture.recordingService.stopReturns = recording.id
-            _ = await fixture.viewModel.startRecording(title: "Live", context: fixture.context)
-            let continuation = try #require(fixture.recordingService.liveAudioContinuation)
+            fixture.recordingService.persistsSessionsIn = nil
+            fixture.recordingService.sessionID = recording.id
+            _ = await fixture.start(title: "Live")
+            let continuation = try #require(fixture.recordingService.live?.audio.continuation)
             oldContinuation?.yield(LiveAudioChunk(samples: [99], source: .mic, sampleRate: 16_000, hostTime: nil))
             continuation.yield(LiveAudioChunk(samples: [Float(index)], source: .mic, sampleRate: 16_000, hostTime: nil))
             await transcriber.waitUntilProcessing()
-            let stop = Task { await fixture.viewModel.stopRecording(context: fixture.context)?.id }
-            let concurrentStop = Task { await fixture.viewModel.stopRecording(context: fixture.context)?.id }
+            let stop = Task { await fixture.stop()?.id }
+            let concurrentStop = Task { await fixture.stop()?.id }
             // Stop must wait until the fake's suspended inference completes.
             await Task.yield()
             #expect(await transcriber.stopCount == index - 1)
@@ -124,7 +149,7 @@ struct NewSessionViewModelTests {
         await waitForSaves(saves, count: 2)
 
         #expect(try savedSegmentTexts(fixture.context) == ["first", "second"])
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
+        _ = await fixture.stop()
         #expect(recording.transcriptSegments.count == 2)
         #expect(fixture.viewModel.unsavedTranscriptSegmentCount == 0)
     }
@@ -140,7 +165,7 @@ struct NewSessionViewModelTests {
         await waitForSaves(saves, count: 2)
         #expect(try savedSegmentTexts(fixture.context).isEmpty)
 
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
+        _ = await fixture.stop()
 
         #expect(try savedSegmentTexts(fixture.context) == ["first", "second"])
         #expect(fixture.viewModel.unsavedTranscriptSegmentCount == 0)
@@ -174,7 +199,7 @@ struct NewSessionViewModelTests {
             speakerEmbeddings: ["Alice": [0.1, 0.2], "speaker_mic_1": [0.3, 0.4]]
         ))
 
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
+        _ = await fixture.stop()
 
         #expect(recording.transcriptSegments.sorted { $0.startTime < $1.startTime }.map(\.speakerId)
             == ["Alice", "Alice", "Alice", "speaker_mic_1"])
@@ -217,7 +242,7 @@ struct NewSessionViewModelTests {
             finalSpeakerIDs: [mic: "speaker_mic_0", app: "Alice"]
         ))
 
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
+        _ = await fixture.stop()
 
         let persisted = recording.transcriptSegments.sorted { $0.startTime < $1.startTime }
         #expect(persisted.map(\.speakerId) == ["speaker_mic_0", "Alice"])
@@ -255,7 +280,7 @@ struct NewSessionViewModelTests {
             speakerEmbeddings: ["Alice": [0.1, 0.2]]
         ))
 
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
+        _ = await fixture.stop()
 
         let markdown = try String(contentsOf: directory.appendingPathComponent("transcript.md"), encoding: .utf8)
         #expect(markdown.lists("from the mic", under: "Speaker 2"))
@@ -275,7 +300,7 @@ struct NewSessionViewModelTests {
         await transcriber.emit("second")
         await waitForSaves(saves, count: 2)
 
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
+        _ = await fixture.stop()
 
         #expect(fixture.viewModel.unsavedTranscriptSegmentCount == 2)
     }
@@ -299,7 +324,7 @@ struct NewSessionViewModelTests {
 
         #expect(fixture.viewModel.newestLiveSegmentID == newest)
         #expect(fixture.viewModel.liveSegments.count == 100)
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
+        _ = await fixture.stop()
     }
 
     private func startScriptedRecording(
@@ -313,9 +338,9 @@ struct NewSessionViewModelTests {
         let recording = RecordingSession(createdAt: .now, duration: 0, micAudioURL: micAudioURL, title: "Live", status: .recording)
         fixture.context.insert(recording)
         try fixture.context.save()
-        fixture.recordingService.startReturns = recording.id
-        fixture.recordingService.stopReturns = recording.id
-        _ = await fixture.viewModel.startRecording(title: "Live", context: fixture.context)
+        fixture.recordingService.persistsSessionsIn = nil
+        fixture.recordingService.sessionID = recording.id
+        _ = await fixture.start(title: "Live")
         await transcriber.waitUntilStarted()
         return (fixture, transcriber, recording)
     }
@@ -336,41 +361,36 @@ struct NewSessionViewModelTests {
     }
 
     @Test
-    func testStateMachineTransitionsIdleToRecordingToStopped() async throws {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
-        defer { cleanup() }
-        _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
+    func aStopSavesTheLiveTranscriptToTheSessionTheEndingNames() async throws {
+        let fixture = makeFixture()
+        defer { fixture.cleanup() }
 
-        recordingService.isRecordingOverride = false
-        recordingService.audioLevelOverride = 0
-        let stoppedSession = RecordingSession(
-            createdAt: .now,
-            duration: 3,
-            micAudioURL: "/tmp/test.wav",
-            title: "Recorded",
-            status: .recorded
-        )
-        context.insert(stoppedSession)
-        try context.save()
-        recordingService.stopReturns = stoppedSession.id
+        let started = try #require(await fixture.start(title: "Session"))
+        #expect(fixture.coordinator.phase == .recording)
+        let stopped = await fixture.stop()
 
-        await viewModel.startRecording(title: "Session", context: context)
-        guard case .recording = viewModel.state else {
-            Issue.record("Expected recording state after start")
-            return
-        }
+        #expect(stopped?.id == started.id)
+        #expect(stopped?.status == .done)
+        #expect(stopped?.transcript != nil)
+    }
 
-        let session = await viewModel.stopRecording(context: context)
-        guard case .idle = viewModel.state else {
-            Issue.record("Expected idle state after stop")
-            return
-        }
-        #expect(session?.id == stoppedSession.id)
+    /// The service's pending capture error arrives on the ending and is shown after the stop.
+    @Test
+    func theEndingsCaptureErrorIsShownAfterTheStop() async throws {
+        let fixture = makeFixture()
+        defer { fixture.cleanup() }
+        try #require(await fixture.start(title: "Session"))
+        fixture.recordingService.pendingError = .captureInterrupted(detail: "stream stopped")
+
+        _ = await fixture.stop()
+
+        #expect(fixture.viewModel.errorMessage == RecordingError.captureInterrupted(detail: nil).localizedDescription)
     }
 
     @Test
     func testStartRecordingIncrementsUsageForSelectedDevice() async {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -380,375 +400,15 @@ struct NewSessionViewModelTests {
         audioDeviceService.selectedDevice = selectedDevice
         viewModel.selectedDevice = selectedDevice
 
-        await viewModel.startRecording(title: "Session", context: context)
+        await fixture.start(title: "Session")
 
         #expect(audioDeviceService.incrementUsageCalls == ["uid-7"])
     }
 
     @Test
-    func monitorWritesMicAndAppLevelsToTheLevelBoxIndependently() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        fixture.recordingService.audioLevelsOverride = (mic: 0.3, app: 0.7)
-
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        let levels = fixture.viewModel.meterLevels
-        await waitUntil { levels.mic == 0.3 && levels.app == 0.7 }
-        #expect(fixture.viewModel.state == .recording)
-        #expect(levels.mic == 0.3)
-        #expect(levels.app == 0.7)
-
-        fixture.recordingService.audioLevelsOverride = (mic: 0.3, app: 0.1)
-        await waitUntil { levels.app == 0.1 }
-        #expect(levels.mic == 0.3)
-        #expect(levels.app == 0.1)
-
-        fixture.recordingService.audioLevelsOverride = (mic: 0.9, app: 0.1)
-        await waitUntil { levels.mic == 0.9 }
-        #expect(levels.mic == 0.9)
-        #expect(levels.app == 0.1)
-        fixture.viewModel.reset()
-    }
-
-    @Test
-    func monitorFollowsTheCapturedMicrophoneAndForgetsItWhenTheRecordingEnds() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        fixture.recordingService.capturedMicrophoneOverride = .switching
-
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        await waitUntil { fixture.viewModel.capturedMicrophone == .switching }
-        #expect(fixture.viewModel.capturedMicrophone == .switching)
-        #expect(!fixture.viewModel.hasCapturedMicrophone)
-
-        let builtIn = CapturedMicrophone.capturing(
-            CapturedMicDevice(uid: "built-in", name: "Built-in Microphone", isSystemDefault: true)
-        )
-        fixture.recordingService.capturedMicrophoneOverride = builtIn
-        await waitUntil { fixture.viewModel.capturedMicrophone == builtIn }
-        #expect(fixture.viewModel.capturedMicrophone == builtIn)
-        #expect(fixture.viewModel.hasCapturedMicrophone)
-
-        fixture.recordingService.capturedMicrophoneOverride = .switching
-        await waitUntil { fixture.viewModel.capturedMicrophone == .switching }
-        #expect(fixture.viewModel.hasCapturedMicrophone)
-
-        fixture.recordingService.isRecordingOverride = false
-        await waitUntil { fixture.viewModel.state == .idle }
-        #expect(fixture.viewModel.capturedMicrophone == nil)
-        #expect(!fixture.viewModel.hasCapturedMicrophone)
-    }
-
-    @Test
-    func resetReturnsTheLevelBoxToZero() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        fixture.recordingService.audioLevelsOverride = (mic: 0.3, app: 0.7)
-
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        let levels = fixture.viewModel.meterLevels
-        await waitUntil { levels.mic == 0.3 && levels.app == 0.7 }
-        #expect(levels.mic == 0.3)
-        #expect(levels.app == 0.7)
-
-        fixture.viewModel.reset()
-        #expect(levels.mic == 0)
-        #expect(levels.app == 0)
-    }
-
-    @Test
-    func testRecordingElapsedTimeFollowsInjectedClock() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        var now = Date(timeIntervalSinceReferenceDate: 1_000)
-        fixture.viewModel.clock = { now }
-
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        now = now.addingTimeInterval(90)
-
-        await waitUntil(timeout: .seconds(3)) { fixture.viewModel.elapsedTime == 90 }
-        #expect(fixture.viewModel.elapsedTime == 90)
-
-        fixture.viewModel.reset()
-    }
-
-    @Test
-    func appLevelStaysZeroWithoutAppCapture() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        fixture.recordingService.audioLevelsOverride = (mic: 0.5, app: 0)
-
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        let levels = fixture.viewModel.meterLevels
-        await waitUntil { levels.mic == 0.5 }
-
-        #expect(levels.mic == 0.5)
-        #expect(levels.app == 0)
-        fixture.viewModel.reset()
-    }
-
-    // MARK: - Observation during a recording
-
-    /// Counts how often observers of one value are told it changed. `withObservationTracking`
-    /// fires once per registration, so the counter re-arms after every notification.
-    @MainActor
-    private final class ObservationCounter {
-        private(set) var count = 0
-        private let read: @MainActor () -> Void
-
-        init(_ read: @escaping @MainActor () -> Void) {
-            self.read = read
-            arm()
-        }
-
-        private func arm() {
-            withObservationTracking {
-                read()
-            } onChange: { [weak self] in
-                MainActor.assumeIsolated { self?.count += 1 }
-                Task { @MainActor in self?.arm() }
-            }
-        }
-    }
-
-    /// Changes the mock's levels and waits until the monitor has published each one, so a
-    /// negative assertion afterwards cannot pass because the monitor never ran.
-    private func confirmTicks(_ fixture: Fixture, passes: Int = 5) async {
-        for pass in 1...passes {
-            let mic = Float(pass) / 10
-            let app = Float(pass) / 20
-            fixture.recordingService.audioLevelsOverride = (mic: mic, app: app)
-            let levels = fixture.viewModel.meterLevels
-            await waitUntil { levels.mic == mic && levels.app == app }
-            #expect(levels.mic == mic)
-            #expect(levels.app == app)
-        }
-    }
-
-    @Test
-    func monitorTicksDoNotNotifyReadersOfRecordingStatusOrLiveSegments() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        let stateReaders = ObservationCounter { _ = fixture.viewModel.state }
-        let isIdleReaders = ObservationCounter { _ = fixture.viewModel.isIdle }
-        let liveSegmentReaders = ObservationCounter { _ = fixture.viewModel.liveSegments }
-
-        await confirmTicks(fixture)
-
-        #expect(stateReaders.count == 0)
-        #expect(isIdleReaders.count == 0)
-        #expect(liveSegmentReaders.count == 0)
-        fixture.viewModel.reset()
-    }
-
-    @Test
-    func levelChangesNotifyNoReaderOfTheViewModel() async {
-        // A transcriber that starts cleanly, a clock that stands still, and capture health
-        // evaluated only on the first pass, so nothing but the levels changes while the observer
-        // is armed. The warm-up passes let that first evaluation finish before arming.
-        let transcriber = ScriptedLiveTranscriber()
-        let fixture = makeFixture(transcriber: transcriber)
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        let now = Date(timeIntervalSinceReferenceDate: 1_000)
-        fixture.viewModel.clock = { now }
-        fixture.viewModel.captureHealthEvaluationInterval = .infinity
-
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        await transcriber.waitUntilStarted()
-        await confirmTicks(fixture, passes: 2)
-        let viewModel = fixture.viewModel
-        let readers = ObservationCounter {
-            _ = viewModel.state
-            _ = viewModel.elapsedTime
-            _ = viewModel.liveSegments
-            _ = viewModel.errorMessage
-            _ = viewModel.isIdlePromptVisible
-            _ = viewModel.didFailToStartRecording
-            _ = viewModel.failedStartSessionID
-            _ = viewModel.unsavedTranscriptSegmentCount
-            _ = viewModel.recordAppAudio
-            _ = viewModel.recordScreen
-            _ = viewModel.lastCaptureHealthEffect
-        }
-
-        await confirmTicks(fixture)
-
-        #expect(readers.count == 0)
-        fixture.viewModel.reset()
-    }
-
-    @Test
-    func startNotifiesReadersOfRecordingStatus() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        let stateReaders = ObservationCounter { _ = fixture.viewModel.state }
-        let isIdleReaders = ObservationCounter { _ = fixture.viewModel.isIdle }
-
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-
-        #expect(fixture.viewModel.state == .recording)
-        #expect(stateReaders.count >= 1)
-        #expect(isIdleReaders.count >= 1)
-        fixture.viewModel.reset()
-    }
-
-    @Test
-    func stopNotifiesReadersOfRecordingStatus() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        await confirmTicks(fixture)
-        let stateReaders = ObservationCounter { _ = fixture.viewModel.state }
-        let isIdleReaders = ObservationCounter { _ = fixture.viewModel.isIdle }
-
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
-
-        #expect(fixture.viewModel.isIdle)
-        #expect(stateReaders.count >= 1)
-        #expect(isIdleReaders.count >= 1)
-    }
-
-    @Test
-    func resetNotifiesReadersOfRecordingStatus() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        await confirmTicks(fixture)
-        let stateReaders = ObservationCounter { _ = fixture.viewModel.state }
-        let isIdleReaders = ObservationCounter { _ = fixture.viewModel.isIdle }
-
-        fixture.viewModel.reset()
-
-        #expect(fixture.viewModel.isIdle)
-        #expect(stateReaders.count >= 1)
-        #expect(isIdleReaders.count >= 1)
-    }
-
-    @Test
-    func captureEndingOnItsOwnNotifiesReadersOfRecordingStatus() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        await confirmTicks(fixture)
-        let stateReaders = ObservationCounter { _ = fixture.viewModel.state }
-        let isIdleReaders = ObservationCounter { _ = fixture.viewModel.isIdle }
-
-        fixture.recordingService.isRecordingOverride = false
-        await waitUntil { fixture.viewModel.isIdle }
-
-        #expect(fixture.viewModel.isIdle)
-        #expect(stateReaders.count >= 1)
-        #expect(isIdleReaders.count >= 1)
-        fixture.viewModel.reset()
-    }
-
-    @Test
-    func elapsedTimeNotifiesReadersOnlyWhenTheWholeSecondChanges() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        var now = Date(timeIntervalSinceReferenceDate: 1_000)
-        fixture.viewModel.clock = { now }
-
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        let elapsedReaders = ObservationCounter { _ = fixture.viewModel.elapsedTime }
-
-        now = now.addingTimeInterval(0.4)
-        await confirmTicks(fixture)
-        now = now.addingTimeInterval(0.5)
-        await confirmTicks(fixture)
-
-        #expect(elapsedReaders.count == 0)
-        #expect(fixture.viewModel.elapsedTime == 0)
-
-        now = now.addingTimeInterval(0.2)
-        await waitUntil { fixture.viewModel.elapsedTime == 1 }
-
-        #expect(fixture.viewModel.elapsedTime == 1)
-        #expect(elapsedReaders.count >= 1)
-        fixture.viewModel.reset()
-    }
-
-    @Test
-    func secondRecordingElapsedTimeStartsFromZero() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        var now = Date(timeIntervalSinceReferenceDate: 1_000)
-        fixture.viewModel.clock = { now }
-
-        await fixture.viewModel.startRecording(title: "First", context: fixture.context)
-        now = now.addingTimeInterval(90)
-        await waitUntil { fixture.viewModel.elapsedTime == 90 }
-        #expect(fixture.viewModel.elapsedTime == 90)
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
-
-        now = now.addingTimeInterval(600)
-        await fixture.viewModel.startRecording(title: "Second", context: fixture.context)
-
-        #expect(fixture.viewModel.elapsedTime == 0)
-        await confirmTicks(fixture)
-        #expect(fixture.viewModel.elapsedTime == 0)
-        fixture.viewModel.reset()
-    }
-
-    @Test
-    func recordingTimerShowsElapsedTimeWhileRecording() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.permissionService.micStatus = .granted
-        fixture.recordingService.isRecordingOverride = true
-        var now = Date(timeIntervalSinceReferenceDate: 1_000)
-        fixture.viewModel.clock = { now }
-        let session = RecordingSession(createdAt: .now, duration: 3_600, micAudioURL: "/tmp/mic.wav", title: "Saved", status: .recording)
-
-        await fixture.viewModel.startRecording(title: "Session", context: fixture.context)
-        now = now.addingTimeInterval(42)
-        await waitUntil { fixture.viewModel.elapsedTime == 42 }
-
-        #expect(RecordingTimerView.displayedDuration(viewModel: fixture.viewModel, session: session) == 42)
-        fixture.viewModel.reset()
-    }
-
-    @Test
-    func recordingTimerShowsSavedDurationWhenNotRecording() {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        let session = RecordingSession(createdAt: .now, duration: 125, micAudioURL: "/tmp/mic.wav", title: "Saved", status: .done)
-
-        #expect(RecordingTimerView.displayedDuration(viewModel: fixture.viewModel, session: session) == 125)
-    }
-
-    @Test
     func testStartRecordingIncrementsUsageForSelectedApp() async {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -758,7 +418,7 @@ struct NewSessionViewModelTests {
         appAudioService.runningApps = [app]
         viewModel.selectApp(app)
 
-        await viewModel.startRecording(title: "Session", context: context)
+        await fixture.start(title: "Session")
 
         #expect(appAudioService.incrementUsageCalls == ["com.apple.Music"])
     }
@@ -766,10 +426,11 @@ struct NewSessionViewModelTests {
     @Test
     func testRestoredSelectionOnLaunchEnablesAppAudioForRecording() async {
         let restoredApp = CapturedApp(bundleID: "com.apple.Music", name: "Music", pid: 123, icon: nil)
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture(
+        let fixture = makeFixture(
             screenRecordingStatus: .granted,
             initialSelectedApp: restoredApp
         )
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, audioDeviceService, appAudioService, menuBarSettings)
 
@@ -778,7 +439,7 @@ struct NewSessionViewModelTests {
         #expect(viewModel.recordAppAudio)
         #expect(viewModel.selectedApp?.bundleID == "com.apple.Music")
 
-        await viewModel.startRecording(title: "Session", context: context)
+        await fixture.start(title: "Session")
 
         #expect(recordingService.startCalls.count == 1)
         #expect(recordingService.startCalls.first?.capturedAppName == "Music")
@@ -787,7 +448,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testStartRecordingPersistsLastUsedMicAndAppSelections() async {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, viewModel, context)
 
@@ -801,7 +463,7 @@ struct NewSessionViewModelTests {
         appAudioService.runningApps = [app]
         viewModel.selectApp(app)
 
-        await viewModel.startRecording(title: "Session", context: context)
+        await fixture.start(title: "Session")
 
         #expect(menuBarSettings.lastUsedMicUID == "uid-7")
         #expect(menuBarSettings.lastUsedAppBundleID == "com.apple.Music")
@@ -809,7 +471,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func startingWhileThePreferredMicIsAbsentCarriesItSeparatelyFromTheStartDevice() async throws {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, appAudioService)
         permissionService.micStatus = .granted
@@ -818,7 +481,7 @@ struct NewSessionViewModelTests {
         audioDeviceService.selectedDevice = builtIn
         audioDeviceService.preferredDeviceUID = "airpods"
 
-        await viewModel.startRecording(title: "Session", context: context)
+        await fixture.start(title: "Session")
 
         let call = try #require(recordingService.startCalls.first)
         #expect(call.micDeviceID == 1)
@@ -828,25 +491,50 @@ struct NewSessionViewModelTests {
 
     @Test
     func aStartRetriedOnTheDefaultInputKeepsThePreferredMic() async throws {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, appAudioService)
         permissionService.micStatus = .granted
         let device = AudioInputDevice(id: 7, uid: "uid-7", name: "Desk Mic")
         audioDeviceService.availableDevices = [device]
         viewModel.selectedDevice = device
-        recordingService.startThrowSequence = [.failedToStart("explicit route")]
+        recordingService.startFallsBackToDefaultMic = true
 
-        await viewModel.startRecording(title: "Session", context: context)
+        let started = try? await fixture.coordinator.start(viewModel.windowChoice(title: "Session"), origin: .window, context: context).get()
 
-        #expect(recordingService.startCalls.map(\.micDeviceID) == [7, nil])
-        #expect(recordingService.startCalls.map(\.preferredMicDeviceUID) == ["uid-7", "uid-7"])
+        #expect(recordingService.startCalls.map(\.micDeviceID) == [7])
+        #expect(recordingService.startCalls.map(\.preferredMicDeviceUID) == ["uid-7"])
         #expect(menuBarSettings.lastUsedMicUID == "uid-7")
+        #expect(started?.capture.microphoneUID == nil)
+        #expect(viewModel.errorMessage == "Selected microphone unavailable. Falling back to system default microphone.")
+    }
+
+    @Test
+    func aStartThatFellBackToTheMicrophoneAloneSaysSoAndStillCountsTheApp() async throws {
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
+        defer { cleanup() }
+        _ = (workspaceService, audioDeviceService)
+        permissionService.micStatus = .granted
+        permissionService.screenRecordingStatus = .granted
+        let app = CapturedApp(bundleID: "com.example.call", name: "Call", pid: 40, icon: nil)
+        appAudioService.runningApps = [app]
+        recordingService.startFallsBackToMicOnly = true
+
+        let started = try? await fixture.coordinator.start(CaptureChoice(title: "Session", app: app), origin: .window, context: context).get()
+
+        #expect(recordingService.startCalls.map(\.appProcessID) == [40])
+        #expect(started?.capture.appBundleID == nil)
+        #expect(appAudioService.incrementUsageCalls == ["com.example.call"])
+        #expect(menuBarSettings.lastUsedAppBundleID == "com.example.call")
+        #expect(viewModel.errorMessage == "App audio capture unavailable. Enable Scriberman in System Settings > Privacy & Security > Screen & System Audio Recording, then relaunch app. Falling back to microphone-only recording.")
     }
 
     @Test
     func testStartRecordingClearsLastUsedAppWhenNoAppSelected() async {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, viewModel, context)
 
@@ -859,21 +547,22 @@ struct NewSessionViewModelTests {
         viewModel.selectApp(app)
         viewModel.selectApp(nil)
 
-        await viewModel.startRecording(title: "Session", context: context)
+        await fixture.start(title: "Session")
 
         #expect(menuBarSettings.lastUsedAppBundleID == nil)
     }
 
     @Test
     func testStartRecordingPassesTitleToService() async {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
         permissionService.micStatus = .granted
         let customTitle = "Meeting with Team"
         
-        await viewModel.startRecording(title: customTitle, context: context)
+        await fixture.start(title: customTitle)
         
         #expect(recordingService.startCalls.count == 1)
         #expect(recordingService.startCalls.first?.title == customTitle)
@@ -882,64 +571,28 @@ struct NewSessionViewModelTests {
     @Test
     func testStartRecordingPassesSelectedDisplayIDWhenScreenRecordingEnabled() async {
         let display = CaptureDisplay(displayID: 77, name: "Display 1", width: 1728, height: 1117)
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture(
+        let fixture = makeFixture(
             screenRecordingStatus: .granted,
             availableDisplays: [display],
             selectedDisplayID: display.displayID
         )
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, audioDeviceService, appAudioService, permissionService, menuBarSettings, context)
 
         permissionService.micStatus = .granted
         viewModel.recordScreen = true
 
-        await viewModel.startRecording(title: "Screen Session", context: context)
+        await fixture.start(title: "Screen Session")
 
         #expect(recordingService.startCalls.count == 1)
         #expect(recordingService.startCalls.first?.captureDisplayID == 77)
     }
 
     @Test
-    func testResetReturnsIdleFromRecordingState() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
-        defer { cleanup() }
-        _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
-
-        viewModel.state = .recording
-
-        viewModel.reset()
-
-        guard case .idle = viewModel.state else {
-            Issue.record("Expected idle state after reset")
-            return
-        }
-    }
-
-    @Test
-    func testIsIdleIsTrueWhenStateIsIdle() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
-        defer { cleanup() }
-        _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
-
-        viewModel.state = .idle
-
-        #expect(viewModel.isIdle)
-    }
-
-    @Test
-    func testIsIdleIsFalseWhenRecording() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
-        defer { cleanup() }
-        _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
-
-        viewModel.state = .recording
-
-        #expect(!(viewModel.isIdle))
-    }
-
-    @Test
     func testCanRecordRequiresGrantedMicrophonePermission() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -955,7 +608,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testCanRecordRequiresSelectedAppWhenAppAudioEnabled() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -973,11 +627,12 @@ struct NewSessionViewModelTests {
     @Test
     func testCanRecordRequiresSelectedDisplayWhenScreenRecordingEnabled() {
         let display = CaptureDisplay(displayID: 55, name: "Display 1", width: 1512, height: 982)
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture(
+        let fixture = makeFixture(
             screenRecordingStatus: .granted,
             availableDisplays: [display],
             selectedDisplayID: display.displayID
         )
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -991,7 +646,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testRecordAppAudioToggleRequestsScreenPermissionWhenNotGranted() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1005,7 +661,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testRecordScreenToggleRequestsScreenPermissionWhenNotGranted() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1019,7 +676,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testSelectAppSetsSelectedAppAndEnablesAppAudioWhenPermissionGranted() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1035,7 +693,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testSelectAppNilDisablesAppAudioAndClearsSelection() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1052,7 +711,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testSelectAppRequestsPermissionWhenNotGranted() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1068,7 +728,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testMicPermissionWarningTextTracksMicStatus() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1087,7 +748,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testScreenPermissionWarningTextTracksScreenStatus() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1106,7 +768,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testRequestMicrophonePermissionInvokesPermissionService() async {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1121,7 +784,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testRequestScreenRecordingPermissionInvokesPermissionService() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1132,11 +796,12 @@ struct NewSessionViewModelTests {
     @Test
     func testSingleAvailableDisplayCanBeUsedWithoutPicker() {
         let display = CaptureDisplay(displayID: 19, name: "Display 1", width: 2560, height: 1440)
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture(
+        let fixture = makeFixture(
             screenRecordingStatus: .granted,
             availableDisplays: [display],
             selectedDisplayID: display.displayID
         )
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1152,11 +817,12 @@ struct NewSessionViewModelTests {
             CaptureDisplay(displayID: 1, name: "Display 1", width: 2560, height: 1440),
             CaptureDisplay(displayID: 2, name: "Display 2", width: 1920, height: 1080)
         ]
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture(
+        let fixture = makeFixture(
             screenRecordingStatus: .granted,
             availableDisplays: displays,
             selectedDisplayID: displays[0].displayID
         )
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1167,7 +833,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testRecheckPermissionsInvokesCheckAndVerifyMethods() async {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1179,7 +846,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testRefreshAudioDevicesOnAppearCallsAudioDeviceServiceRefresh() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1189,7 +857,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testRefreshAudioDevicesOnPanelExpandedCallsAudioDeviceServiceRefresh() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1199,7 +868,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testAppAudioToggleRemainsEnabledWhenScreenPermissionNotGranted() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1209,7 +879,8 @@ struct NewSessionViewModelTests {
 
     @Test
     func testAirPodsDisconnectScenarioUpdatesSelectedDeviceStateFromService() {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1231,39 +902,127 @@ struct NewSessionViewModelTests {
     }
 
     @Test
-    func testSelectedDeviceChangeWhileRecordingRetargetsRecordingService() async {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
-        defer { cleanup() }
-        _ = (workspaceService, audioDeviceService, appAudioService, permissionService, menuBarSettings, context)
-
-        recordingService.isRecordingOverride = true
+    func aSelectedMicrophoneIsSentToTheRecordingService() async {
+        let fixture = makeFixture()
+        defer { fixture.cleanup() }
         let device = AudioInputDevice(id: 7, uid: "uid-7", name: "Desk Mic")
 
-        viewModel.selectedDevice = device
-        await waitForRetargetCalls(recordingService, expectedCount: 1)
+        fixture.viewModel.selectedDevice = device
 
-        #expect(recordingService.retargetMicCalls == ["uid-7"])
+        #expect(await CaptureCoordinatorTests.eventually { fixture.recordingService.retargets == [device] })
+    }
+
+    // MARK: - Selections recorded through the coordinator
+
+    @Test
+    func aStartRecordsItsOwnChoiceAndLeavesTheWindowSelectionsAlone() async throws {
+        let fixture = makeFixture(screenRecordingStatus: .granted)
+        defer { fixture.cleanup() }
+        let windowMic = AudioInputDevice(id: 1, uid: "mic-window", name: "Window Mic")
+        let apiMic = AudioInputDevice(id: 2, uid: "mic-api", name: "API Mic")
+        let windowApp = CapturedApp(bundleID: "com.example.window", name: "Window App", pid: 10, icon: nil)
+        let apiApp = CapturedApp(bundleID: "com.example.api", name: "API App", pid: 20, icon: nil)
+        fixture.audioDeviceService.availableDevices = [windowMic, apiMic]
+        fixture.appAudioService.runningApps = [windowApp, apiApp]
+        fixture.viewModel.selectedDevice = windowMic
+        fixture.viewModel.selectApp(windowApp)
+
+        let started = try await fixture.coordinator.start(
+            CaptureChoice(title: "API", microphone: apiMic, app: apiApp),
+            origin: .window,
+            context: fixture.context
+        ).get()
+
+        let call = try #require(fixture.recordingService.startCalls.first)
+        #expect(call.micDeviceID == 2)
+        #expect(call.appProcessID == 20)
+        #expect(call.title == "API")
+        #expect(started.capture == CaptureSources(microphoneUID: "mic-api", appBundleID: "com.example.api", displayID: nil))
+        #expect(fixture.viewModel.selectedDevice == windowMic)
+        #expect(fixture.viewModel.selectedApp == windowApp)
     }
 
     @Test
-    func testSelectedDeviceChangeWhileIdleDoesNotRetargetRecordingService() async {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
-        defer { cleanup() }
-        _ = (workspaceService, audioDeviceService, appAudioService, permissionService, menuBarSettings, context)
+    func aWindowStartRecordsTheWindowSelections() async throws {
+        let fixture = makeFixture(screenRecordingStatus: .granted)
+        defer { fixture.cleanup() }
+        let mic = AudioInputDevice(id: 3, uid: "mic-desk", name: "Desk Mic")
+        let app = CapturedApp(bundleID: "com.example.call", name: "Call", pid: 30, icon: nil)
+        fixture.audioDeviceService.availableDevices = [mic]
+        fixture.appAudioService.runningApps = [app]
+        fixture.viewModel.selectedDevice = mic
+        fixture.viewModel.selectApp(app)
 
-        recordingService.isRecordingOverride = false
-        let device = AudioInputDevice(id: 7, uid: "uid-7", name: "Desk Mic")
+        let started = try #require(await fixture.start(title: "Window"))
 
-        viewModel.selectedDevice = device
-        await Task.yield()
-        await Task.yield()
+        let call = try #require(fixture.recordingService.startCalls.first)
+        #expect(call.micDeviceID == 3)
+        #expect(call.appProcessID == 30)
+        #expect(fixture.coordinator.current?.id == started.id)
+        #expect(fixture.coordinator.current?.capture == CaptureSources(microphoneUID: "mic-desk", appBundleID: "com.example.call", displayID: nil))
+    }
 
-        #expect(recordingService.retargetMicCalls.isEmpty)
+    @Test
+    func quickStartRecordsTheLastUsedMicrophoneAndAppUnderTheDefaultTitle() async throws {
+        let fixture = makeFixture(screenRecordingStatus: .granted)
+        defer { fixture.cleanup() }
+        let mic = AudioInputDevice(id: 6, uid: "mic-last", name: "Last Mic")
+        let app = CapturedApp(bundleID: "com.example.last", name: "Last App", pid: 60, icon: nil)
+        fixture.audioDeviceService.availableDevices = [mic]
+        fixture.appAudioService.runningApps = [app]
+        fixture.menuBarSettings.lastUsedMicUID = "mic-last"
+        fixture.menuBarSettings.lastUsedAppBundleID = "com.example.last"
+
+        let started = try await fixture.coordinator.quickStart(origin: .menuBar, context: fixture.context).get()
+
+        #expect(fixture.appAudioService.refreshCalls > 0)
+        let call = try #require(fixture.recordingService.startCalls.first)
+        #expect(call.micDeviceID == 6)
+        #expect(call.appProcessID == 60)
+        #expect(call.capturedAppName == "Last App")
+        #expect(call.captureDisplayID == nil)
+        #expect(call.title == "Untitled Session")
+        #expect(started.capture == CaptureSources(microphoneUID: "mic-last", appBundleID: "com.example.last", displayID: nil))
+    }
+
+    /// The last-used mic is absent: the recording starts on the system default as before, carries
+    /// the absent mic as its preference, and the saved choice is not overwritten by the fallback.
+    @Test
+    func quickStartWhileTheLastUsedMicIsAbsentKeepsAndCarriesThePreference() async throws {
+        let fixture = makeFixture()
+        defer { fixture.cleanup() }
+        let builtIn = AudioInputDevice(id: 1, uid: "builtin", name: "Built-in Mic")
+        fixture.audioDeviceService.availableDevices = [builtIn]
+        fixture.audioDeviceService.selectedDevice = builtIn
+        fixture.audioDeviceService.preferredDeviceUID = "airpods"
+        fixture.menuBarSettings.lastUsedMicUID = "airpods"
+
+        _ = try await fixture.coordinator.quickStart(origin: .menuBar, context: fixture.context).get()
+
+        let call = try #require(fixture.recordingService.startCalls.first)
+        #expect(call.micDeviceID == nil)
+        #expect(call.preferredMicDeviceUID == "airpods")
+        #expect(fixture.audioDeviceService.preferredDeviceUID == "airpods")
+        #expect(fixture.menuBarSettings.lastUsedMicUID == "airpods")
+    }
+
+    @Test
+    func quickStartWithNoLastUsedSelectionsRecordsTheDefaultMicrophoneAlone() async throws {
+        let fixture = makeFixture()
+        defer { fixture.cleanup() }
+        fixture.appAudioService.runningApps = [CapturedApp(bundleID: "com.example.other", name: "Other", pid: 70, icon: nil)]
+
+        _ = try await fixture.coordinator.quickStart(origin: .menuBar, context: fixture.context).get()
+
+        let call = try #require(fixture.recordingService.startCalls.first)
+        #expect(call.micDeviceID == nil)
+        #expect(call.appProcessID == nil)
     }
 
     @Test(.tags(.sourceLint))
     func testNewSessionPanelShowsMicPermissionWarningIndicator() throws {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1276,7 +1035,8 @@ struct NewSessionViewModelTests {
 
     @Test(.tags(.sourceLint))
     func testNewSessionPanelPromptRequestsMicPermissionViaViewModel() throws {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1286,7 +1046,8 @@ struct NewSessionViewModelTests {
 
     @Test(.tags(.sourceLint))
     func testNewSessionPanelRefreshesAudioDevicesOnAppear() throws {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1296,7 +1057,8 @@ struct NewSessionViewModelTests {
 
     @Test(.tags(.sourceLint))
     func testNewSessionPanelHasNoPermissionBannerAndWarnsOnScreenRow() throws {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1319,7 +1081,8 @@ struct NewSessionViewModelTests {
 
     @Test(.tags(.sourceLint))
     func testRefreshAudioDevicesOnAppearPreparesLiveTranscriptionWithWorkspace() throws {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
@@ -1330,21 +1093,14 @@ struct NewSessionViewModelTests {
 
     @Test(.tags(.sourceLint))
     func testInitializationFailureMessageDirectsUserToSettingsModels() throws {
-        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = makeFixture()
+        let fixture = makeFixture()
+        let (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context, _, cleanup) = fixture.parts
         defer { cleanup() }
         _ = (workspaceService, recordingService, audioDeviceService, appAudioService, permissionService, menuBarSettings, viewModel, context)
 
         let source = try newSessionViewModelSource()
         #expect(source.contains("catch LiveTranscriptionError.initializationFailed"))
         #expect(source.contains("Open Settings → Models to install ASR and Speaker Diarization models."))
-    }
-
-    @Test(.tags(.sourceLint))
-    func testMenuBarStartRecordingOverloadIsPresent() throws {
-        let source = try newSessionViewModelSource()
-        #expect(source.contains("func startRecording("))
-        #expect(source.contains("micDeviceUID: String?"))
-        #expect(source.contains("app: CapturedApp?"))
     }
 
     private func newSessionPanelSource() throws -> String {
@@ -1361,20 +1117,6 @@ struct NewSessionViewModelTests {
         return try String(contentsOf: fileURL, encoding: .utf8)
     }
 
-    private func waitForRetargetCalls(
-        _ recordingService: MockRecordingService,
-        expectedCount: Int,
-        timeoutNanoseconds: UInt64 = 5_000_000_000,
-        pollNanoseconds: UInt64 = 10_000_000
-    ) async {
-        let start = DispatchTime.now().uptimeNanoseconds
-        while DispatchTime.now().uptimeNanoseconds - start < timeoutNanoseconds {
-            if recordingService.retargetMicCalls.count >= expectedCount {
-                return
-            }
-            try? await Task.sleep(nanoseconds: pollNanoseconds)
-        }
-    }
     // MARK: - Start verification and retry
 
     /// Polls until `condition` holds, or gives up. The verification delay is compressed to
@@ -1391,81 +1133,94 @@ struct NewSessionViewModelTests {
         }
     }
 
-    /// Settles the healthy path, where there is no observable end state to poll for: give the
-    /// verification task room to run and then confirm it did nothing.
-    @MainActor
-    private func waitForVerificationPass(_ recordingService: MockRecordingService) async {
-        await waitUntil { recordingService.frameCountCallCount >= 1 }
-        try? await Task.sleep(for: .milliseconds(50))
+    // MARK: - Idle prompt over the coordinator's snapshots
+
+    private func idleSettings(threshold: TimeInterval, allIdle: Bool = true, autoStop: Bool = false) -> IdlePromptSettings {
+        IdlePromptSettings(
+            isEnabled: true,
+            watchAppAudio: true,
+            watchMicAudio: true,
+            watchUserInput: false,
+            requiresAllSourcesIdle: allIdle,
+            idleThreshold: threshold,
+            autoStopEnabled: autoStop,
+            autoStopDelay: 0.05
+        )
     }
 
-    @Test
-    @MainActor
-    func testHealthyStartIsNotRestarted() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.recordingService.frameCountQueue = [(mic: 512, app: nil)]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitForVerificationPass(fixture.recordingService)
-
-        #expect(fixture.recordingService.restartAudioCaptureCallCount == 0)
-        #expect(!fixture.viewModel.didFailToStartRecording)
+    /// Starts a recording that captures app audio, which the idle prompt needs.
+    private func startWithApp(_ fixture: Fixture) async throws -> RecordingSession {
+        fixture.permissionService.micStatus = .granted
+        fixture.permissionService.screenRecordingStatus = .granted
+        let app = CapturedApp(bundleID: "com.example.call", name: "Call", pid: 40, icon: nil)
+        fixture.appAudioService.runningApps = [app]
+        return try await fixture.coordinator.start(
+            CaptureChoice(title: "Paused", app: app), origin: .window, context: fixture.context
+        ).get().session
     }
 
-    @Test
-    @MainActor
-    func testDeadStartIsRestartedOnceAndRecovers() async {
+    @Test(arguments: [true, false])
+    func theIdlePromptAppearsDuringAPauseAndAResumeClosesIt(allIdle: Bool) async throws {
         let fixture = makeFixture()
         defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        // Dead on the first check, writing after the restart.
-        fixture.recordingService.frameCountQueue = [(mic: 0, app: nil), (mic: 512, app: nil)]
+        // Long enough that a slow snapshot after the resume still sees the resume as recent.
+        let rules = idleSettings(threshold: 30, allIdle: allIdle)
+        fixture.viewModel.idlePromptPreferencesProvider = { rules }
+        try await startWithApp(fixture)
+        _ = await fixture.coordinator.pause()
 
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.restartAudioCaptureCallCount >= 1 }
-        await waitUntil { fixture.recordingService.frameCountCallCount >= 2 }
-        try? await Task.sleep(for: .milliseconds(50))
-
-        #expect(fixture.recordingService.restartAudioCaptureCallCount == 1)
-        #expect(!fixture.viewModel.didFailToStartRecording)
-    }
-
-    @Test
-    @MainActor
-    func testDeadStartThatStaysDeadFailsAfterExactlyOneRestart() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.recordingService.frameCountQueue = [(mic: 0, app: nil)]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.didFailToStartRecording }
-
-        // Restarted once, never twice.
-        #expect(fixture.recordingService.restartAudioCaptureCallCount == 1)
-        #expect(fixture.viewModel.didFailToStartRecording)
-        if case .idle = fixture.viewModel.state {} else {
-            Issue.record("expected the failed session to return to idle")
+        // Both sources were last active at the start, an hour ago; nothing heard while paused counts.
+        let startedAt = Date().addingTimeInterval(-3_600)
+        fixture.recordingService.update {
+            $0.startedAt = startedAt
+            $0.activityTimestamps = RecordingActivity(mic: startedAt, app: startedAt)
         }
+        await waitUntil { fixture.viewModel.isIdlePromptVisible }
+        #expect(fixture.viewModel.isIdlePromptVisible)
+
+        _ = await fixture.coordinator.resume()
+        await waitUntil { !fixture.viewModel.isIdlePromptVisible }
+        #expect(!fixture.viewModel.isIdlePromptVisible)
     }
 
-    /// A restart that will not start at all must not be retried again either.
+    /// With no activity on either source, idleness counts from the snapshot's start time.
     @Test
-    @MainActor
-    func testFailedRestartIsNotRetried() async {
+    func theIdlePromptMeasuresIdlenessFromTheSnapshotStartTime() async throws {
         let fixture = makeFixture()
         defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.recordingService.frameCountQueue = [(mic: 0, app: nil)]
-        fixture.recordingService.restartAudioCaptureResult = false
+        let rules = idleSettings(threshold: 600)
+        fixture.viewModel.idlePromptPreferencesProvider = { rules }
+        try await startWithApp(fixture)
 
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.didFailToStartRecording }
+        fixture.recordingService.update { $0.startedAt = Date().addingTimeInterval(-3_600) }
 
-        #expect(fixture.recordingService.restartAudioCaptureCallCount == 1)
-        #expect(fixture.viewModel.didFailToStartRecording)
+        await waitUntil { fixture.viewModel.isIdlePromptVisible }
+        #expect(fixture.viewModel.isIdlePromptVisible)
+    }
+
+    @Test
+    func theIdleAutoStopStopsAPausedRecording() async throws {
+        let fixture = makeFixture()
+        defer { fixture.cleanup() }
+        let rules = idleSettings(threshold: 0.1, autoStop: true)
+        fixture.viewModel.idlePromptPreferencesProvider = { rules }
+        let coordinator = fixture.coordinator
+        let context = fixture.context
+        var stopped: UUID?
+        fixture.viewModel.onIdlePromptStopRequested = { stopped = await coordinator.stop(context: context)?.id }
+        let started = try await startWithApp(fixture)
+        _ = await coordinator.pause()
+
+        // The service sends a snapshot every 50 ms; the fake sends one per change.
+        for _ in 0..<400 where stopped == nil {
+            if fixture.recordingService.snapshot.phase == .paused {
+                fixture.recordingService.update { $0.elapsed += 0.05 }
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        #expect(stopped == started.id)
+        #expect(coordinator.phase == .idle)
     }
 
     /// The failure panel's Open needs to know which session failed, so the window can show it.
@@ -1474,35 +1229,22 @@ struct NewSessionViewModelTests {
     func testFailedStartRemembersTheSessionUntilDismissed() async {
         let fixture = makeFixture()
         defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.recordingService.frameCountQueue = [(mic: 0, app: nil)]
-        fixture.recordingService.restartAudioCaptureResult = false
+        let failed = UUID()
+        fixture.recordingService.startError = RecordingStartCheckFailure(sessionID: failed)
+        var presentations: [Bool] = []
+        fixture.viewModel.onRecordingStartFailurePresentationChanged = { presentations.append($0) }
 
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.didFailToStartRecording }
+        let started = await fixture.start(title: "t")
 
-        #expect(fixture.viewModel.failedStartSessionID == fixture.recordingService.startReturns)
+        #expect(started == nil)
+        #expect(fixture.viewModel.didFailToStartRecording)
+        #expect(presentations == [true])
+        #expect(fixture.viewModel.errorMessage == nil)
+        #expect(fixture.coordinator.phase == .idle)
+        #expect(fixture.viewModel.failedStartSessionID == failed)
 
         fixture.viewModel.dismissRecordingStartFailure()
         #expect(fixture.viewModel.failedStartSessionID == nil)
-    }
-
-    /// The retry keeps the same session: no second session is persisted.
-    @Test
-    @MainActor
-    func testRetryDoesNotPersistASecondSession() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.recordingService.frameCountQueue = [(mic: 0, app: nil), (mic: 512, app: nil)]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.restartAudioCaptureCallCount >= 1 }
-        await waitUntil { fixture.recordingService.frameCountCallCount >= 2 }
-        try? await Task.sleep(for: .milliseconds(50))
-
-        #expect(fixture.recordingService.startCalls.count == 1)
-        #expect(fixture.recordingService.restartAudioCaptureCallCount == 1)
     }
 
     // MARK: - Recording start failure panel
@@ -1551,534 +1293,51 @@ struct NewSessionViewModelTests {
         #expect(presentations == [false])
     }
 
-    // MARK: - Capture health (observation only)
+    // MARK: - Capture loss
 
-    /// Health is sampled repeatedly for the life of the recording, not once near the start.
+    /// A recording the service failed is presented the way a failed start is, and its session is
+    /// kept as recorded.
     @Test
     @MainActor
-    func testCaptureHealthIsEvaluatedRepeatedlyWhileRecording() async {
+    func testAFailedEndingPresentsTheCaptureLossFailure() async throws {
         let fixture = makeFixture()
         defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
+        var presentations: [Bool] = []
+        fixture.viewModel.onRecordingStartFailurePresentationChanged = { presentations.append($0) }
+        let started = try #require(await fixture.start(title: "Interrupted"))
 
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= 3 }
-
-        #expect(fixture.recordingService.captureHealthSnapshotCallCount >= 3)
-    }
-
-    /// Frames that keep advancing are never judged unhealthy, however long the recording runs.
-    @Test
-    @MainActor
-    func testAdvancingCaptureIsNeverJudgedUnhealthy() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 0.02,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
-        )
-        fixture.recordingService.captureHealthSnapshotQueue = (1...40).map {
-            CaptureHealthMonitor.Snapshot(micFrames: Int64($0) * 960, appFrames: nil)
-        }
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= 10 }
-
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .none)
-        #expect(!fixture.viewModel.wasCaptureInterrupted)
-    }
-
-    /// Capture that stops mid-recording is detected — the case the start safety net cannot see,
-    /// because it verifies once and never looks again.
-    @Test
-    @MainActor
-    func testStalledCaptureIsDetectedMidRecording() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 0.05,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
-        )
-        // A single snapshot is returned for every call, so the frame count never advances.
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.lastCaptureHealthEffect == .restart }
-
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .restart)
-    }
-
-    /// Detection must not act yet. Recovery ships in a later step, behind a flag, so this stage can
-    /// be validated against real recordings without anything tearing capture down.
-    @Test
-    @MainActor
-    func testDetectionDoesNotActWhileObservationOnly() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 0.05,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
-        )
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-        // Healthy at start, so any restart observed could only have come from capture health.
-        fixture.recordingService.frameCountQueue = [(mic: 512, app: nil)]
-        fixture.audioSyncStore.set(false, forKey: AudioSyncConfig.FlagDefinitions.shipped.captureHealthRecovery.key)
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        // Turned on after the recording started: this recording keeps the value it started with.
-        fixture.audioSyncStore.set(true, forKey: AudioSyncConfig.FlagDefinitions.shipped.captureHealthRecovery.key)
-        await waitUntil { fixture.viewModel.lastCaptureHealthEffect == .restart }
-        try? await Task.sleep(for: .milliseconds(100))
-
-        #expect(fixture.recordingService.restartAudioCaptureCallCount == 0)
-        #expect(fixture.recordingService.restartAudioCaptureInPlaceCallCount == 0)
-        #expect(!fixture.viewModel.didFailToStartRecording)
-        if case .recording = fixture.viewModel.state {} else {
-            Issue.record("observation-only detection must leave the recording running")
-        }
-    }
-
-    /// A stream error is direct evidence and does not wait out the stall threshold.
-    @Test
-    @MainActor
-    func testReportedStreamFailureIsDetectedWithoutWaitingForAStall() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 3_600,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
-        )
-        // Frames keep advancing throughout; only the failure count says the stream died.
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 960, appFrames: nil, streamFailureCount: 0),
-            CaptureHealthMonitor.Snapshot(micFrames: 1_920, appFrames: nil, streamFailureCount: 1)
-        ]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.lastCaptureHealthEffect == .restart }
-
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .restart)
-    }
-
-    /// The injected threshold is honoured: a long one keeps a stalled source healthy.
-    @Test
-    @MainActor
-    func testLongStallThresholdDefersJudgement() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 3_600,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
-        )
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= 10 }
-
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .none)
-    }
-
-    /// App audio stalling on its own must not be judged a dead capture: under unified capture,
-    /// restarting for it would tear down a healthy microphone.
-    @Test
-    @MainActor
-    func testAppOnlyStallIsNotTreatedAsDeadCapture() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: 0.05,
-            consecutiveRestartLimit: 3,
-            totalRestartLimit: 10
-        )
-        fixture.recordingService.captureHealthSnapshotQueue = (1...40).map {
-            CaptureHealthMonitor.Snapshot(micFrames: Int64($0) * 960, appFrames: 960)
-        }
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= 12 }
-
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .none)
-    }
-
-    /// Stopping ends evaluation and clears the monitor, so the next recording starts from a clean
-    /// baseline rather than mid-stall.
-    @Test
-    @MainActor
-    func testStoppingEndsCaptureHealthEvaluation() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        // The recording monitor's loop exits unless the service reports it is recording.
-        fixture.recordingService.isRecordingOverride = true
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.captureHealthSnapshotCallCount >= 2 }
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
-
-        let countAfterStop = fixture.recordingService.captureHealthSnapshotCallCount
-        try? await Task.sleep(for: .milliseconds(100))
-
-        #expect(fixture.recordingService.captureHealthSnapshotCallCount == countAfterStop)
-        #expect(fixture.viewModel.lastCaptureHealthEffect == .none)
-        #expect(!fixture.viewModel.wasCaptureInterrupted)
-    }
-
-    // MARK: - Capture health recovery
-
-    private func enableRecovery(
-        _ fixture: Fixture,
-        stallThreshold: TimeInterval = 0.05,
-        consecutiveRestartLimit: Int = 3
-    ) {
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.viewModel.captureHealthEvaluationInterval = 0.01
-        fixture.audioSyncStore.set(true, forKey: AudioSyncConfig.FlagDefinitions.shipped.captureHealthRecovery.key)
-        fixture.viewModel.captureHealthConfiguration = CaptureHealthMonitor.Configuration(
-            stallThreshold: stallThreshold,
-            consecutiveRestartLimit: consecutiveRestartLimit,
-            totalRestartLimit: 10
-        )
-        fixture.recordingService.isRecordingOverride = true
-    }
-
-    /// The view model is created before the flag is turned on; the next recording still uses it.
-    @Test
-    @MainActor
-    func testRecoveryTurnedOnAfterViewModelCreationAppliesToTheNextRecording() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.audioSyncStore.set(false, forKey: AudioSyncConfig.FlagDefinitions.shipped.captureHealthRecovery.key)
-        enableRecovery(fixture)
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.restartAudioCaptureInPlaceCallCount >= 1 }
-
-        #expect(fixture.recordingService.restartAudioCaptureInPlaceCallCount >= 1)
-    }
-
-    /// Each recording hands the recording service the flag values read when it started.
-    @Test
-    @MainActor
-    func testEachRecordingStartsWithTheFlagValuesCurrentAtItsStart() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        let keys = AudioSyncConfig.FlagDefinitions.shipped
-
-        fixture.audioSyncStore.set(false, forKey: keys.timelineMixdown.key)
-        fixture.audioSyncStore.set(false, forKey: keys.captureHealthRecovery.key)
-        _ = await fixture.viewModel.startRecording(title: "first", context: fixture.context)
-        _ = await fixture.viewModel.stopRecording(context: fixture.context)
-
-        fixture.audioSyncStore.set(true, forKey: keys.timelineMixdown.key)
-        fixture.audioSyncStore.set(true, forKey: keys.captureHealthRecovery.key)
-        _ = await fixture.viewModel.startRecording(title: "second", context: fixture.context)
-
-        #expect(fixture.recordingService.startCalls.map(\.audioSyncFlags) == [
-            AudioSyncFlags(isTimelineMixdownEnabled: false, isCaptureHealthRecoveryEnabled: false),
-            AudioSyncFlags(isTimelineMixdownEnabled: true, isCaptureHealthRecoveryEnabled: true)
-        ])
-    }
-
-    /// A stalled capture is restarted in place, not through the start path that overwrites the
-    /// audio files.
-    @Test
-    @MainActor
-    func testDeadCaptureIsRestartedInPlace() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        enableRecovery(fixture)
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.restartAudioCaptureInPlaceCallCount >= 1 }
-
-        #expect(fixture.recordingService.restartAudioCaptureInPlaceCallCount >= 1)
-        // The start path overwrites the files; it must never be the mid-session recovery.
-        #expect(fixture.recordingService.restartAudioCaptureCallCount == 0)
-    }
-
-    /// A restart that recovers keeps the recording running and the session untouched.
-    @Test
-    @MainActor
-    func testRecoveredRestartKeepsTheRecordingRunning() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        enableRecovery(fixture)
-        // Dead once, then producing frames again after the restart.
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil),
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ] + (1...40).map { CaptureHealthMonitor.Snapshot(micFrames: 512 + Int64($0) * 960, appFrames: nil) }
-
-        let sessionID = fixture.recordingService.startReturns
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.restartAudioCaptureInPlaceCallCount >= 1 }
-        try? await Task.sleep(for: .milliseconds(150))
-
-        #expect(!fixture.viewModel.didFailToStartRecording)
-        if case .recording = fixture.viewModel.state {} else {
-            Issue.record("a recovered restart must leave the recording running")
-        }
-        // No second session was created for the restart.
-        let sessions = (try? fixture.context.fetch(FetchDescriptor<RecordingSession>())) ?? []
-        #expect(sessions.filter { $0.id != sessionID }.isEmpty)
-    }
-
-    /// When restarts are exhausted the recording is stopped and reported — but finalized, not
-    /// discarded, because unlike a failed start it captured real audio.
-    @Test
-    @MainActor
-    func testExhaustedRestartsStopAndReportTheRecording() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        enableRecovery(fixture, consecutiveRestartLimit: 1)
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-        let stopped = RecordingSession(
-            createdAt: .now,
-            duration: 8,
-            micAudioURL: "/tmp/mic.wav",
-            title: "Interrupted",
-            status: .recorded
-        )
-        fixture.context.insert(stopped)
-        try? fixture.context.save()
-        fixture.recordingService.stopReturns = stopped.id
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.didFailToStartRecording }
+        await fixture.recordingService.failStop()
+        await waitUntil { fixture.viewModel.didFailToStartRecording && fixture.coordinator.phase == .idle }
 
         #expect(fixture.viewModel.didFailToStartRecording)
-        if case .idle = fixture.viewModel.state {} else {
-            Issue.record("a recording stopped by capture loss must return to idle")
-        }
-        // Finalized through the normal stop path, so the audio it did capture survives. Unlike a
-        // failed start, the session is neither discarded nor marked `.error`.
-        let sessions = (try? fixture.context.fetch(FetchDescriptor<RecordingSession>())) ?? []
-        #expect(sessions.contains { $0.id == stopped.id })
-        if case .error = stopped.status {
+        #expect(fixture.viewModel.failedStartSessionID == started.id)
+        #expect(presentations == [true])
+        #expect(fixture.coordinator.phase == .idle)
+        // Kept for finalization, not marked failed as a start that captured nothing is.
+        let sessions = try fixture.context.fetch(FetchDescriptor<RecordingSession>())
+        #expect(sessions.contains { $0.id == started.id })
+        if case .error = started.status {
             Issue.record("a recording that captured audio must not be finalized as an error")
         }
     }
 
-    /// The failure is presented the same way a failed start is.
+    /// A requested ending is not a failure.
     @Test
     @MainActor
-    func testCaptureLossPresentsTheFailurePanel() async {
+    func testARequestedEndingPresentsNoFailure() async throws {
         let fixture = makeFixture()
         defer { fixture.cleanup() }
-        enableRecovery(fixture, consecutiveRestartLimit: 1)
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
         var presentations: [Bool] = []
         fixture.viewModel.onRecordingStartFailurePresentationChanged = { presentations.append($0) }
+        try #require(await fixture.start(title: "t"))
 
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { presentations.contains(true) }
+        _ = await fixture.stop()
 
-        #expect(presentations.contains(true))
-    }
-
-    /// The failure log of a recording stopped by capture health says so, with that recording's own
-    /// write-failure counts.
-    @Test
-    @MainActor
-    func testExhaustedRestartsWriteARestartsExhaustedFailureLogWithRealCounts() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        enableRecovery(fixture, consecutiveRestartLimit: 1)
-        var snapshot = CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: 7_495_680)
-        snapshot.micWriteFailures = 4
-        snapshot.appWriteFailures = 2
-        fixture.recordingService.captureHealthSnapshotQueue = [snapshot]
-        var written: [SessionFailureLogWriter.Failure] = []
-        fixture.viewModel.writeSessionFailureLog = { failure, _ in written.append(failure) }
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.didFailToStartRecording }
-
-        #expect(written.count == 1)
-        let failure = written.first
-        #expect(failure?.kind == .restartsExhausted)
-        #expect(failure?.micFrames == 512)
-        #expect(failure?.appFrames == 7_495_680)
-        #expect(failure?.micWriteFailures == 4)
-        #expect(failure?.appWriteFailures == 2)
-        #expect(failure?.restartAttempted == true)
-    }
-
-    @Test
-    @MainActor
-    func testFailedStartWritesAStartVerificationFailureLogWithRealCounts() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.recordingService.frameCountQueue = [(mic: 0, app: nil)]
-        fixture.recordingService.writeFailureCounts = (mic: 3, app: 1)
-        var written: [SessionFailureLogWriter.Failure] = []
-        fixture.viewModel.writeSessionFailureLog = { failure, _ in written.append(failure) }
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.didFailToStartRecording }
-
-        #expect(written.count == 1)
-        let failure = written.first
-        #expect(failure?.kind == .startVerification)
-        #expect(failure?.micFrames == 0)
-        #expect(failure?.appFrames == nil)
-        #expect(failure?.micWriteFailures == 3)
-        #expect(failure?.appWriteFailures == 1)
-        #expect(failure?.restartAttempted == true)
-    }
-
-    /// A restart that will not start is not a recovery: the budget keeps counting and the
-    /// recording is eventually stopped rather than left running dead.
-    @Test
-    @MainActor
-    func testRestartThatDoesNotTakeStillExhaustsTheBudget() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        enableRecovery(fixture, consecutiveRestartLimit: 2)
-        fixture.recordingService.restartAudioCaptureInPlaceResult = false
-        fixture.recordingService.captureHealthSnapshotQueue = [
-            CaptureHealthMonitor.Snapshot(micFrames: 512, appFrames: nil)
-        ]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.viewModel.didFailToStartRecording }
-
-        #expect(fixture.recordingService.restartAudioCaptureInPlaceCallCount == 2)
-        #expect(fixture.viewModel.didFailToStartRecording)
-    }
-
-    /// Capture ending behind the view model's back must return the UI to idle. This branch was
-    /// unreachable while `pendingError` was never assigned.
-    @Test
-    @MainActor
-    func testCaptureEndingBehindTheViewModelReturnsToIdle() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.recordingService.isRecordingOverride = true
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { if case .recording = fixture.viewModel.state { return true } else { return false } }
-
-        // Capture stops without the view model asking, exactly as a dead stream would.
-        fixture.recordingService.pendingError = .captureInterrupted(detail: "stream stopped")
-        fixture.recordingService.isRecordingOverride = false
-
-        await waitUntil { if case .idle = fixture.viewModel.state { return true } else { return false } }
-        if case .idle = fixture.viewModel.state {} else {
-            Issue.record("the UI must not keep showing a recording that has ended")
-        }
-        #expect(fixture.viewModel.errorMessage != nil)
-    }
-
-    // MARK: - Verification is anchored to capture start
-
-    /// The delay is counted from when capture started, so start-up work that runs afterwards --
-    /// loading ASR and diarizer models, which takes an unbounded amount of time -- cannot push the
-    /// check later.
-    @Test
-    @MainActor
-    func testRemainingDelayShrinksByTimeAlreadyElapsed() {
-        let start = Date(timeIntervalSince1970: 1_000_000)
-        let remaining = NewSessionViewModel.remainingDelay(
-            .seconds(1),
-            since: start,
-            now: start.addingTimeInterval(0.4)
-        )
-        #expect(remaining <= .milliseconds(601))
-        #expect(remaining >= .milliseconds(599))
-    }
-
-    @Test
-    @MainActor
-    func testRemainingDelayIsZeroOnceTheDelayHasAlreadyElapsed() {
-        let start = Date(timeIntervalSince1970: 1_000_000)
-        // Model loading took four seconds; the one-second check is already overdue and must run
-        // immediately rather than waiting another full second.
-        let remaining = NewSessionViewModel.remainingDelay(
-            .seconds(1),
-            since: start,
-            now: start.addingTimeInterval(4)
-        )
-        #expect(remaining == .zero)
-    }
-
-    @Test
-    @MainActor
-    func testRemainingDelayIsTheFullDelayWhenNoTimeHasPassed() {
-        let start = Date(timeIntervalSince1970: 1_000_000)
-        #expect(
-            NewSessionViewModel.remainingDelay(.seconds(1), since: start, now: start) == .seconds(1)
-        )
-    }
-
-    /// Verification still runs, and still restarts a dead start exactly once, now that it is
-    /// scheduled before live transcription rather than after it.
-    @Test
-    @MainActor
-    func testVerificationStillRunsWhenScheduledBeforeLiveTranscription() async {
-        let fixture = makeFixture()
-        defer { fixture.cleanup() }
-        fixture.viewModel.startVerificationDelay = .milliseconds(1)
-        fixture.recordingService.frameCountQueue = [(mic: 0, app: nil), (mic: 512, app: nil)]
-
-        _ = await fixture.viewModel.startRecording(title: "t", context: fixture.context)
-        await waitUntil { fixture.recordingService.restartAudioCaptureCallCount >= 1 }
-
-        #expect(fixture.recordingService.restartAudioCaptureCallCount == 1)
+        #expect(fixture.coordinator.phase == .idle)
         #expect(!fixture.viewModel.didFailToStartRecording)
+        #expect(presentations.isEmpty)
     }
+
 }
 
 private actor SuspendedLiveTranscriber: LiveTranscribing {

@@ -26,7 +26,7 @@ struct IdlePromptActionsTests {
     private func makeViewModel() -> NewSessionViewModel {
         NewSessionViewModel(
             workspaceService: MockWorkspaceService(),
-            recordingService: MockRecordingService(),
+            recordingService: FakeRecordingService(),
             audioDeviceService: MockAudioDeviceService(),
             appAudioService: StubIdlePromptAppAudioService(),
             screenCaptureService: StubIdlePromptScreenCaptureService(),

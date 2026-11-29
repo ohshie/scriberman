@@ -129,7 +129,7 @@ final class ExtensionAPIRecording {
                 return ExtensionAPIHandler.error(.notFound, status: 404)
             }
             return ExtensionAPIHandler.json(TransitionBody(session: SessionBody(session)))
-        case .failure(.notRecording), .failure(.cancelled):
+        case .failure(.notRecording):
             return ExtensionAPIHandler.error(.notRecording, status: 409)
         case .failure(.resumeFailed):
             return ExtensionAPIHandler.error(.resumeFailed, status: 500)
