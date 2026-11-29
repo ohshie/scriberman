@@ -2242,6 +2242,27 @@ extension RecordingServicePauseTests {
     }
 
     @Test
+    func stopKeepsAppAudioDeliveredWhileTheStreamDrains() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.remove() }
+        let id = try await fixture.start(appProcessID: 1)
+        let capture = try #require(fixture.captures.unified.last)
+        let buffer = try CaptureAudioGateTests.makeSampleBuffer(
+            fixture.value20ms(Self.before), sampleRate: 48_000, hostTime: fixture.time.host
+        )
+        capture.micHandler.processSampleBufferForTesting(buffer)
+        fixture.time.advance(ms: 20)
+        fixture.suspender.arm(.streamStop)
+        defer { fixture.suspender.release() }
+        let stopping = Task { await fixture.service.stopReturningSession() }
+        try #require(await fixture.suspender.waitUntilHolding())
+        capture.appHandler.processSampleBufferForTesting(buffer)
+        fixture.suspender.release()
+        #expect(await stopping.value == id)
+        #expect(try samples(fixture.session(id).appAudioURL) == run(Self.before, 1))
+    }
+
+    @Test
     func twoConcurrentStopsShareOneStopAndSendOneEnding() async throws {
         let fixture = try await makeFixture()
         defer { fixture.remove() }
