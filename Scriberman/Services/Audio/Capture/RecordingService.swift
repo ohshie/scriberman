@@ -1322,23 +1322,20 @@ actor RecordingService: RecordingServiceProtocol {
 
     private func saveAndScheduleFinalization() async -> UUID? {
 
-        // Read before teardown: these counters live on the capture sessions, which are released
-        // immediately below. Zero app frames for the whole recording means app audio never
-        // arrived, and the recording is finalized as microphone-only.
+        deregisterMicHardwareListeners()
+        // stop() drains the sample callbacks and closes both writers. Their final counts
+        // include any writes that were queued when the stop was requested.
+        await unifiedCaptureSession?.stop()
         let appFramesAtStop = appAudioURL == nil ? nil : unifiedCaptureSession?.appFramesWritten
         let micFramesAtStop = unifiedCaptureSession?.micFramesWritten
-        // Write failures are read here for the same reason: the counters live on the capture
-        // sessions, which are released below.
         let writeFailuresAtStop = (unifiedCaptureSession?.micWriteFailureCount ?? 0) + (unifiedCaptureSession?.appWriteFailureCount ?? 0)
+        unifiedCaptureSession = nil
         if writeFailuresAtStop > 0 {
             logger.warning(
                 "Recording finished with \(writeFailuresAtStop, privacy: .public) audio write failure(s). Captured audio is intact; the failed intervals are silence."
             )
         }
 
-        deregisterMicHardwareListeners()
-        await unifiedCaptureSession?.stop()
-        unifiedCaptureSession = nil
         let activeScreenCaptureSession = screenCaptureSession
         screenCaptureSession = nil
         await activeScreenCaptureSession?.stop()
