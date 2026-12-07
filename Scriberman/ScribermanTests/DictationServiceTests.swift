@@ -843,3 +843,148 @@ private final class PassScript: @unchecked Sendable {
         return pass
     }
 }
+
+/// Dictation audio is collected off the main actor, so a busy main thread cannot hold it back.
+@Suite
+struct DictationAudioCollectionTests {
+    private func stream(_ chunks: [[Float]]) -> AsyncThrowingStream<[Float], Error> {
+        AsyncThrowingStream { continuation in
+            for chunk in chunks { continuation.yield(chunk) }
+            continuation.finish()
+        }
+    }
+
+    @Test
+    func collectAllKeepsEveryChunkInOrder() async throws {
+        let all = try await DictationService.collectAll(stream([[1, 2], [3], [4, 5, 6]]))
+
+        #expect(all == [1, 2, 3, 4, 5, 6])
+    }
+
+    /// The main thread is held for two seconds. Collection that needed it would finish only after.
+    @Test
+    func collectAllFinishesWhileTheMainThreadIsBlocked() async throws {
+        let mainHeld = DispatchSemaphore(value: 0)
+        let releaseMain = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            mainHeld.signal()
+            _ = releaseMain.wait(timeout: .now() + 2)
+        }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                mainHeld.wait()
+                continuation.resume()
+            }
+        }
+        let started = ContinuousClock.now
+
+        let all = try await DictationService.collectAll(stream([[1], [2]]))
+        let elapsed = ContinuousClock.now - started
+        releaseMain.signal()
+
+        #expect(all == [1, 2])
+        #expect(elapsed < .seconds(1))
+    }
+
+    @Test
+    func forwardInBatchesReadsWhileTheMainThreadIsBlocked() async throws {
+        let mainHeld = DispatchSemaphore(value: 0)
+        let releaseMain = DispatchSemaphore(value: 0)
+        let read = Locked(0)
+        let source = AsyncThrowingStream<[Float], Error> { continuation in
+            for value in 1...4 { continuation.yield([Float(value)]) }
+            continuation.finish()
+        }
+        let counted = CountingStream(source, read: read).stream
+        DispatchQueue.main.async {
+            mainHeld.signal()
+            _ = releaseMain.wait(timeout: .now() + 2)
+        }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                mainHeld.wait()
+                continuation.resume()
+            }
+        }
+
+        // Batches of 10 are never reached: everything is read before the single delivery.
+        let forwarding = Task { try await DictationService.forwardInBatches(counted, batchSize: 10) { _ in } }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while read.value < 4, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let readWhileBlocked = read.value
+        releaseMain.signal()
+        try await forwarding.value
+
+        #expect(readWhileBlocked == 4)
+    }
+
+    @Test
+    func forwardInBatchesDeliversInOrderInBatchesThenTheRemainder() async throws {
+        let delivered = Locked<[[Float]]>([])
+
+        try await DictationService.forwardInBatches(stream([[1, 2], [3], [4, 5], [6]]), batchSize: 3) { batch in
+            delivered.mutate { $0.append(batch) }
+        }
+
+        #expect(delivered.value == [[1, 2, 3], [4, 5, 6]])
+    }
+
+    @Test
+    func forwardInBatchesDeliversAShortTail() async throws {
+        let delivered = Locked<[[Float]]>([])
+
+        try await DictationService.forwardInBatches(stream([[1, 2, 3], [4]]), batchSize: 3) { batch in
+            delivered.mutate { $0.append(batch) }
+        }
+
+        #expect(delivered.value == [[1, 2, 3], [4]])
+    }
+
+    @Test
+    func levelCoalescerSendsThePeakOncePerInterval() {
+        let now = Locked(ContinuousClock.now)
+        let coalescer = LevelCoalescer(interval: .milliseconds(66), clock: { now.value })
+
+        #expect(coalescer.offer(0.2) == 0.2)
+        now.mutate { $0 = $0.advanced(by: .milliseconds(20)) }
+        #expect(coalescer.offer(0.9) == nil)
+        now.mutate { $0 = $0.advanced(by: .milliseconds(20)) }
+        #expect(coalescer.offer(0.1) == nil)
+        now.mutate { $0 = $0.advanced(by: .milliseconds(30)) }
+        #expect(coalescer.offer(0.3) == 0.9)
+        now.mutate { $0 = $0.advanced(by: .milliseconds(70)) }
+        #expect(coalescer.offer(0.4) == 0.4)
+    }
+}
+
+/// Counts the chunks read from a stream.
+private struct CountingStream: Sendable {
+    let stream: AsyncThrowingStream<[Float], Error>
+
+    init(_ source: AsyncThrowingStream<[Float], Error>, read: Locked<Int>) {
+        let iterator = IteratorBox(source.makeAsyncIterator())
+        stream = AsyncThrowingStream(unfolding: {
+            let chunk = try await iterator.next()
+            if chunk != nil { read.mutate { $0 += 1 } }
+            return chunk
+        })
+    }
+}
+
+/// Lets the unfolding closure advance the source; only ever read by one consumer.
+private final class IteratorBox: @unchecked Sendable {
+    private var iterator: AsyncThrowingStream<[Float], Error>.AsyncIterator
+    init(_ iterator: AsyncThrowingStream<[Float], Error>.AsyncIterator) { self.iterator = iterator }
+    func next() async throws -> [Float]? { try await iterator.next() }
+}
+
+/// A value read and written from any thread.
+private final class Locked<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value { lock.withLock { stored } }
+    func mutate(_ change: (inout Value) -> Void) { lock.withLock { change(&stored) } }
+}
