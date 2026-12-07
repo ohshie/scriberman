@@ -1,8 +1,21 @@
-<?xml version="1.0" standalone="yes"?>
+<?xml version="1.0" encoding="utf-8"?>
 <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
     <channel>
         <title>Scriberman</title>
         <item>
+            <title>1.2.2</title>
+            <pubDate>Mon, 07 Dec 2026 22:00:57 +0100</pubDate>
+            <sparkle:channel>beta</sparkle:channel>
+            <sparkle:version>44</sparkle:version>
+            <sparkle:shortVersionString>1.2.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description><![CDATA[<h2>Scriberman 1.2.2</h2>
+<p>Scriberman 1.2.2 release.</p>
+]]></description>
+            <enclosure url="https://github.com/ohshie/scriberman/releases/download/v1.2.2-beta.44/Scriberman-1.2.2-44-arm64.dmg" length="18311427" type="application/octet-stream" sparkle:edSignature="9QbpCjXttLgKulRMa8HDCTZMdmJKKb5d3MllFXM/jLAzfSKvmzNCFVLk2E+I+FcnpIXkY8z41Ekklxbj5mJDDA=="/>
+        </item>
+    <item>
             <title>1.2.1</title>
             <pubDate>Mon, 07 Dec 2026 15:16:25 +0100</pubDate>
             <sparkle:version>43</sparkle:version>
@@ -18,6 +31,5 @@
 </ul>
 ]]></description>
             <enclosure url="https://github.com/ohshie/scriberman/releases/download/v1.2.1/Scriberman-1.2.1-43-arm64.dmg" length="18307194" type="application/octet-stream" sparkle:edSignature="53vhIcU0XuXmVfnkr7La0aZE5wCz/kWtZS5Rd/N4SWI3hANOp2tSMwvGEJJ3Gi60PtiVxin+uYv3vZcbG21GDQ=="/>
-        </item>
-    </channel>
+        </item></channel>
 </rss>
