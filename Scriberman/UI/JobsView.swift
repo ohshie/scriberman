@@ -49,6 +49,7 @@ struct JobsView: View {
     }
 
     var body: some View {
+        let _ = RenderDiagnostics.body("JobsView")
         // The search field and filter control sit outside this branch on purpose. They used to be
         // chips inside `listContent`, so filtering down to nothing replaced them with the empty
         // state and left no way to unfilter.
@@ -96,6 +97,7 @@ struct JobsView: View {
             query: viewModel.searchQuery,
             revision: viewModel.searchContentRevision(for: items)
         )) {
+            RenderDiagnostics.record("jobs.searchTask")
             await viewModel.updateSearchMatches(for: items)
         }
         .onChange(of: selection) { _, newSelection in

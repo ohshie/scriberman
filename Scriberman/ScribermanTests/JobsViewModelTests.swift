@@ -877,6 +877,18 @@ final class JobsViewModelTests {
     // MARK: - Search: snippets and match locations
 
     @Test
+    func testWithoutAQueryTheRevisionIgnoresContent() {
+        let session = makeSearchableSession(day: 20, title: "Standup", spokenText: "migration next week")
+        let items: [JobsViewModel.SessionListItem] = [.recording(session)]
+        let before = viewModel.searchContentRevision(for: items)
+
+        let replacement = TranscriptSegment(speakerId: "A", text: "moved", startTime: 0, endTime: 1)
+        session.retranscript = Transcript(fullText: replacement.text, segments: [replacement], speakers: [])
+
+        #expect(viewModel.searchContentRevision(for: items) == before)
+    }
+
+    @Test
     func testContentChangeRefreshesMatchesWithAnUnchangedQuery() async throws {
         let session = makeSearchableSession(day: 20, title: "Standup", spokenText: "migration next week")
         viewModel.searchQuery = "migration"

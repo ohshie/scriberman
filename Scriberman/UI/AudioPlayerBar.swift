@@ -21,6 +21,7 @@ struct AudioPlayerBar: View {
     }
 
     var body: some View {
+        let _ = RenderDiagnostics.body("AudioPlayerBar")
         Group {
             // Nothing until there is something to play. The bar used to float a spinner and
             // "Getting recording ready…" over the recording, which is a progress report on a file
@@ -37,6 +38,7 @@ struct AudioPlayerBar: View {
             }
         }
         .onAppear {
+            RenderDiagnostics.record("playerBar.appear")
             previousMixdownURL = mixdownURL
             loadMixdownIfAvailable()
         }
