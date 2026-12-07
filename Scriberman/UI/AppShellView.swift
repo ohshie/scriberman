@@ -220,6 +220,7 @@ struct AppShellView: View {
     }
 
     var body: some View {
+        let _ = RenderDiagnostics.body("AppShellView")
         presentedShell
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase == .active else {
@@ -239,6 +240,7 @@ struct AppShellView: View {
             if newValue != nil {
                 pendingDeletions.close()
             }
+            RenderDiagnostics.record("shell.selectionChanged")
             guard oldValue?.id != newValue?.id else {
                 return
             }

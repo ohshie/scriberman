@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     static let finalizationQuitTimeout: Duration = .seconds(15)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        RenderDiagnostics.start()
         registerLifecycleObservers()
     }
 

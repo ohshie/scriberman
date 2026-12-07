@@ -166,6 +166,7 @@ struct TranscriptDetailView: View {
     }
 
     var body: some View {
+        let _ = RenderDiagnostics.body("TranscriptDetailView")
         observedTranscript
         .safeAreaBar(edge: .bottom) {
             if isSearchVisible {
