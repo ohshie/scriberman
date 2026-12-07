@@ -14,14 +14,31 @@ final class JobsViewModel {
         case recording(RecordingSession)
         case imported(ImportedSession)
 
-        var id: String {
+        /// The kind of session and its UUID. List and Table gather identifiers often, so they are
+        /// built without string formatting (WWDC23 "Demystify SwiftUI performance").
+        enum ID: Hashable {
+            case pending(UUID)
+            case recording(UUID)
+            case imported(UUID)
+
+            /// "recording:<UUID>" and the like: the session IDs the extension API sends and accepts.
+            var stringValue: String {
+                switch self {
+                case .pending(let uuid): "pending:\(uuid.uuidString)"
+                case .recording(let uuid): "recording:\(uuid.uuidString)"
+                case .imported(let uuid): "imported:\(uuid.uuidString)"
+                }
+            }
+        }
+
+        var id: ID {
             switch self {
             case .pending(let session):
-                return "pending:\(session.id.uuidString)"
+                return .pending(session.id)
             case .recording(let session):
-                return "recording:\(session.id.uuidString)"
+                return .recording(session.id)
             case .imported(let session):
-                return "imported:\(session.id.uuidString)"
+                return .imported(session.id)
             }
         }
 
@@ -144,19 +161,33 @@ final class JobsViewModel {
         referenceDate: Date = .now,
         calendar: Calendar = .current
     ) -> [SessionDateSection] {
-        SessionDateGroup.allCases.compactMap { group in
-            let sectionItems = items.filter {
-                if case .pending = $0 {
-                    return false
-                }
-                return sessionDateGroup(for: $0.createdAt, referenceDate: referenceDate, calendar: calendar) == group
+        // One pass: each session's date is read from the store and placed in a group once.
+        var buckets: [SessionDateGroup: [(item: SessionListItem, createdAt: Date)]] = [:]
+        for item in items {
+            if case .pending = item {
+                continue
             }
-
-            guard !sectionItems.isEmpty else {
+            let createdAt = item.createdAt
+            let group = sessionDateGroup(for: createdAt, referenceDate: referenceDate, calendar: calendar)
+            buckets[group, default: []].append((item, createdAt))
+        }
+        return SessionDateGroup.allCases.compactMap { group in
+            guard let entries = buckets[group], !entries.isEmpty else {
                 return nil
             }
+            return SessionDateSection(
+                group: group,
+                items: entries.sorted { $0.createdAt > $1.createdAt }.map(\.item)
+            )
+        }
+    }
 
-            return SessionDateSection(group: group, items: sectionItems.sorted { $0.createdAt > $1.createdAt })
+    /// The list's sections, grouped again only when the items, their dates or the day change. The
+    /// list is rebuilt on every selection, and grouping reads every session from the store.
+    func sections(for items: [SessionListItem]) -> [SessionDateSection] {
+        let now = Date.now
+        return sectionsCache.sections(for: items, referenceDate: now, calendar: .current) {
+            groupedSections(for: $0, referenceDate: now)
         }
     }
 
@@ -235,7 +266,9 @@ final class JobsViewModel {
     ///
     /// Stage two of the search, and the expensive half: it decodes transcripts. Only sessions that
     /// survived narrowing are in here, and only after the query has settled.
-    private(set) var searchMatches: [String: SessionSearchMatch] = [:]
+    private(set) var searchMatches: [SessionListItem.ID: SessionSearchMatch] = [:]
+    // Filled during body evaluation, so it must not be observed.
+    @ObservationIgnored private var sectionsCache = SessionSectionsCache()
 
     /// How long the query must hold still before transcripts are decoded.
     ///
@@ -302,8 +335,8 @@ final class JobsViewModel {
 
     /// Decodes the transcript of every item that matched on transcript text, and locates the query
     /// in it. Title-only matches are absent, which is what leaves their rows without a snippet.
-    static func searchMatches(query: String, items: [SessionListItem]) -> [String: SessionSearchMatch] {
-        var located: [String: SessionSearchMatch] = [:]
+    static func searchMatches(query: String, items: [SessionListItem]) -> [SessionListItem.ID: SessionSearchMatch] {
+        var located: [SessionListItem.ID: SessionSearchMatch] = [:]
         for item in items where matches(query: query, item: item) == .transcript {
             guard let transcript = displayedTranscript(for: item),
                   let match = SessionSearchSnippetBuilder.match(query: query, in: transcript) else {
@@ -833,4 +866,66 @@ enum SingleAudioImportError: Error, Equatable, Sendable {
     case workspaceUnavailable
     /// The new session could not be saved.
     case notRecorded
+}
+
+/// The last grouping of the session list, kept until the items, their dates or the day change.
+struct SessionSectionsCache {
+    private struct Key: Equatable {
+        let ids: [JobsViewModel.SessionListItem.ID]
+        let dates: [Date]
+        let day: Date
+    }
+
+    private var key: Key?
+    private var cached: [JobsViewModel.SessionDateSection] = []
+
+    @MainActor
+    mutating func sections(
+        for items: [JobsViewModel.SessionListItem],
+        referenceDate: Date,
+        calendar: Calendar,
+        compute: ([JobsViewModel.SessionListItem]) -> [JobsViewModel.SessionDateSection]
+    ) -> [JobsViewModel.SessionDateSection] {
+        let key = Key(
+            ids: items.map(\.id),
+            dates: items.map(\.createdAt),
+            day: calendar.startOfDay(for: referenceDate)
+        )
+        if key == self.key {
+            return cached
+        }
+        cached = compute(items)
+        self.key = key
+        return cached
+    }
+}
+
+/// The session list's fetches. They skip the stored transcripts and transformations: the list
+/// shows none of them, and sorting rows that carry them made SQLite spill its sort to disk on the
+/// main thread. A skipped attribute is still read on access, at the cost of its own fetch
+/// (`FetchDescriptor.propertiesToFetch`). Search reads `searchableText`, which is fetched.
+enum SessionListFetch {
+    static var recordings: FetchDescriptor<RecordingSession> {
+        var descriptor = FetchDescriptor<RecordingSession>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
+        descriptor.propertiesToFetch = [
+            \.id, \.createdAt, \.duration, \.micAudioURL, \.appAudioURL, \.screenVideoURL, \.mixdownURL,
+            \.title, \.capturedAppName, \.statusRawValue, \.errorMessage, \.screenCaptureWarning,
+            \.appAudioMissing, \.captureInterruptionCount, \.captureWriteFailureCount,
+            \.partiallyCoveredSources, \.mixdownAttemptCountValue, \.screenMuxState,
+            \.videoStartHostTimeNanos, \.audioAnchorHostTimeNanos, \.screenMuxAttemptCountValue,
+            \.audioSyncTimelineMixdownEnabled, \.audioSyncUnifiedCaptureEnabled,
+            \.audioSyncCaptureHealthRecoveryEnabled, \.searchableText, \.originalMixdownURL,
+            \.originalScreenVideoURL, \.trimEnd, \.spliceGroupID,
+        ]
+        return descriptor
+    }
+
+    static var imported: FetchDescriptor<ImportedSession> {
+        var descriptor = FetchDescriptor<ImportedSession>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
+        descriptor.propertiesToFetch = [
+            \.id, \.createdAt, \.duration, \.mixdownURL, \.title, \.originalFileName, \.originalFormat,
+            \.statusRawValue, \.errorMessage, \.searchableText,
+        ]
+        return descriptor
+    }
 }
