@@ -66,6 +66,25 @@ struct EndingTranscriptTests {
         #expect(shown.speakers.map(\.label) == ["Alice", "Speaker 2"])
     }
 
+    @Test
+    func savingLiveTranscriptLastsFromStopUntilTheTranscriptIsSaved() {
+        let session = makeSession(status: .recorded)
+        insertSegment("hello", start: 1, into: session)
+        #expect(session.isSavingLiveTranscript)
+
+        session.transcript = Transcript(fullText: "hello", segments: [], speakers: [])
+        session.status = .done
+
+        #expect(!session.isSavingLiveTranscript)
+    }
+
+    @Test
+    func recordedSessionWithoutLiveSegmentsIsNotSavingALiveTranscript() {
+        let session = makeSession(status: .recorded)
+
+        #expect(!session.isSavingLiveTranscript)
+    }
+
     // MARK: Helpers
 
     private func makeSession(status: RecordingStatus) -> RecordingSession {
