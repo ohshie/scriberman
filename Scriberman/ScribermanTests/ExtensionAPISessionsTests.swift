@@ -295,7 +295,7 @@ struct ExtensionAPISessionsTests {
         #expect(jobs.searchQuery == "Planning")
         #expect(jobs.selectedTagIDs == [work.id])
         let windowItems = jobs.sessionItems(recordingSessions: [workSession, clientSession], importedSessions: [], preserving: nil)
-        #expect(windowItems.map(\.id) == ["recording:\(workSession.id.uuidString)"])
+        #expect(windowItems.map(\.id) == [.recording(workSession.id)])
     }
 
     // MARK: - Latest

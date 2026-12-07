@@ -45,7 +45,7 @@ struct JobsView: View {
     }
 
     private var sections: [JobsViewModel.SessionDateSection] {
-        viewModel.groupedSections(for: items)
+        viewModel.sections(for: items)
     }
 
     var body: some View {
