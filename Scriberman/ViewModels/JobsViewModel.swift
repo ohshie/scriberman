@@ -249,7 +249,14 @@ final class JobsViewModel {
     }
 
     /// Reads the same stored text as filtering, without decoding transcripts.
+    ///
+    /// Evaluated on every list body, so it stays cheap when idle: without a query there are no
+    /// matches to refresh and no text is read. With one, the text is hashed as raw bytes, which
+    /// skips the Unicode normalization `String` hashing does.
     func searchContentRevision(for items: [SessionListItem]) -> Int {
+        guard activeSearchQuery != nil else {
+            return 0
+        }
         var hasher = Hasher()
         for item in items {
             hasher.combine(item.id)
@@ -257,12 +264,21 @@ final class JobsViewModel {
             case .pending:
                 break
             case .recording(let session):
-                hasher.combine(session.searchableText)
+                Self.combineBytes(of: session.searchableText, into: &hasher)
             case .imported(let session):
-                hasher.combine(session.searchableText)
+                Self.combineBytes(of: session.searchableText, into: &hasher)
             }
         }
         return hasher.finalize()
+    }
+
+    private static func combineBytes(of text: String?, into hasher: inout Hasher) {
+        guard var text else {
+            hasher.combine(-1)
+            return
+        }
+        hasher.combine(text.utf8.count)
+        text.withUTF8 { hasher.combine(bytes: UnsafeRawBufferPointer($0)) }
     }
 
     /// Recomputes `searchMatches` for the current query once it settles.

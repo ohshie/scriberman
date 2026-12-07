@@ -30,6 +30,7 @@ final class AudioPlayerViewModel {
     }
 
     func load(url: URL) {
+        RenderDiagnostics.record("player.load")
         tearDownPlaybackEndedObserver()
         loadedURL = url
 
@@ -83,6 +84,7 @@ final class AudioPlayerViewModel {
     /// Loads the current URL again, so a file replaced on disk (by a trim or a restore) is played
     /// and its duration shown instead of the item built for the file it replaced.
     func reload() {
+        RenderDiagnostics.record("player.reload")
         guard let loadedURL else { return }
         stop()
         load(url: loadedURL)
@@ -113,6 +115,7 @@ final class AudioPlayerViewModel {
     }
 
     func stop() {
+        RenderDiagnostics.record("player.stop")
         pause()
         player.seek(to: .zero)
         currentTime = 0
@@ -120,6 +123,7 @@ final class AudioPlayerViewModel {
     }
 
     func clear() {
+        RenderDiagnostics.record("player.clear")
         stop()
         statusObservation = nil
         tearDownPlaybackEndedObserver()
@@ -138,6 +142,7 @@ final class AudioPlayerViewModel {
             guard let self, isScrubbing == false, pendingSeeks == 0 else {
                 return
             }
+            RenderDiagnostics.record(isPlaying ? "player.tick" : "player.tickWhilePaused")
 
             let seconds = time.seconds
             if seconds.isFinite {

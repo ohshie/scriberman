@@ -139,7 +139,7 @@ final class RecordingSession {
     var transcript: Transcript? {
         get {
             guard let transcriptData else { return nil }
-            return try? JSONDecoder().decode(Transcript.self, from: transcriptData)
+            return TranscriptDecodeCache.transcript(from: transcriptData)
         }
         set {
             if let newValue {
@@ -154,7 +154,7 @@ final class RecordingSession {
     var retranscript: Transcript? {
         get {
             guard let retranscriptData else { return nil }
-            return try? JSONDecoder().decode(Transcript.self, from: retranscriptData)
+            return TranscriptDecodeCache.transcript(from: retranscriptData)
         }
         set {
             if let newValue {
