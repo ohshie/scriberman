@@ -50,9 +50,14 @@ final class RecordingSession {
     /// Retained for existing SwiftData stores; capture no longer reads this retired flag.
     var audioSyncUnifiedCaptureEnabled: Bool?
     var audioSyncCaptureHealthRecoveryEnabled: Bool?
-    var transcriptData: Data?
-    var retranscriptData: Data?
-    var aiTransformationsData: Data?
+    /// Content stored in the session's own row before `RecordingSessionContent` existed. Moved out
+    /// at startup by `SessionContentMigration`; read through the accessors below until then.
+    @Attribute(originalName: "transcriptData") var inlineTranscriptData: Data?
+    @Attribute(originalName: "retranscriptData") var inlineRetranscriptData: Data?
+    @Attribute(originalName: "aiTransformationsData") var inlineAiTransformationsData: Data?
+    /// The transcript passes and AI transformations. Goes with the session.
+    @Relationship(deleteRule: .cascade, inverse: \RecordingSessionContent.session)
+    var content: RecordingSessionContent?
     /// Plain text this session can be searched by — the displayed transcript pass, kept current by
     /// the transcript setters. Optional and absent from the initialiser: existing sessions have it
     /// backfilled at startup rather than through a migration.
@@ -69,8 +74,8 @@ final class RecordingSession {
     @Relationship var tags: [RecordingTag] = []
     var originalMixdownURL: String?
     var originalScreenVideoURL: String?
-    var originalTranscriptData: Data?
-    var originalRetranscriptData: Data?
+    @Attribute(originalName: "originalTranscriptData") var inlineOriginalTranscriptData: Data?
+    @Attribute(originalName: "originalRetranscriptData") var inlineOriginalRetranscriptData: Data?
     var trimEnd: Double?
     var spliceGroupID: UUID?
 
@@ -136,6 +141,77 @@ final class RecordingSession {
     /// Whether the screen video could not be produced and `screen-tmp.mov` is still waiting.
     var didScreenVideoFinalizationFail: Bool { screenMuxState == ScreenMuxState.failed.rawValue }
 
+    var transcriptData: Data? {
+        get {
+            if let content { return content.transcriptData }
+            return inlineTranscriptData
+        }
+        set { writableContent.transcriptData = newValue }
+    }
+
+    var retranscriptData: Data? {
+        get {
+            if let content { return content.retranscriptData }
+            return inlineRetranscriptData
+        }
+        set { writableContent.retranscriptData = newValue }
+    }
+
+    var aiTransformationsData: Data? {
+        get {
+            if let content { return content.aiTransformationsData }
+            return inlineAiTransformationsData
+        }
+        set { writableContent.aiTransformationsData = newValue }
+    }
+
+    var originalTranscriptData: Data? {
+        get {
+            if let content { return content.originalTranscriptData }
+            return inlineOriginalTranscriptData
+        }
+        set { writableContent.originalTranscriptData = newValue }
+    }
+
+    var originalRetranscriptData: Data? {
+        get {
+            if let content { return content.originalRetranscriptData }
+            return inlineOriginalRetranscriptData
+        }
+        set { writableContent.originalRetranscriptData = newValue }
+    }
+
+    /// Whether this session's content still sits in its own row, as stored before
+    /// `RecordingSessionContent` existed.
+    var hasInlineContent: Bool {
+        content == nil && (inlineTranscriptData != nil || inlineRetranscriptData != nil || inlineAiTransformationsData != nil || inlineOriginalTranscriptData != nil || inlineOriginalRetranscriptData != nil)
+    }
+
+    /// Moves content still stored in this session's row into its `RecordingSessionContent`. Idempotent.
+    func moveInlineContent() {
+        _ = writableContent
+    }
+
+    /// The content row, created on first write with whatever this session's own row still held.
+    private var writableContent: RecordingSessionContent {
+        if let content { return content }
+        let created = RecordingSessionContent(
+            transcriptData: inlineTranscriptData,
+            retranscriptData: inlineRetranscriptData,
+            aiTransformationsData: inlineAiTransformationsData,
+            originalTranscriptData: inlineOriginalTranscriptData,
+            originalRetranscriptData: inlineOriginalRetranscriptData
+        )
+        inlineTranscriptData = nil
+        inlineRetranscriptData = nil
+        inlineAiTransformationsData = nil
+        inlineOriginalTranscriptData = nil
+        inlineOriginalRetranscriptData = nil
+        modelContext?.insert(created)
+        content = created
+        return created
+    }
+
     var transcript: Transcript? {
         get {
             guard let transcriptData else { return nil }
@@ -195,9 +271,13 @@ final class RecordingSession {
         self.statusRawValue = status.persistedValue
         self.errorMessage = errorMessage
         self.mixdownAttemptCountValue = mixdownAttemptCount
-        self.transcriptData = transcriptData
-        self.retranscriptData = retranscriptData
-        self.aiTransformationsData = aiTransformationsData
+        if transcriptData != nil || retranscriptData != nil || aiTransformationsData != nil {
+            self.content = RecordingSessionContent(
+                transcriptData: transcriptData,
+                retranscriptData: retranscriptData,
+                aiTransformationsData: aiTransformationsData
+            )
+        }
         if case .error = status {
             self.status = status
         }

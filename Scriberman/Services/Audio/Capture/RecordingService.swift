@@ -111,13 +111,19 @@ actor RecordingService: RecordingServiceProtocol {
         var delay: Duration
         var sleep: SnapshotSleep
         var verdict: @Sendable (_ micFrames: Int64?, _ appFrames: Int64?) -> RecordingStartVerifier.Verdict
+        /// When set, the check looks this often for written microphone audio and passes as soon as
+        /// it finds some, instead of waiting out `delay`. `delay` still bounds the wait. Nil waits
+        /// out `delay` in one sleep.
+        var micPollInterval: Duration? = nil
 
         /// Long enough for the first buffers to land, short enough that a dead recording is caught
-        /// before the user has said anything worth keeping.
+        /// before the user has said anything worth keeping. Microphone audio written earlier
+        /// passes it at once, so a working start is not held for the whole second.
         static let standard = StartCheck(
             delay: .seconds(1),
             sleep: { try await Task.sleep(for: $0) },
-            verdict: { RecordingStartVerifier.verdict(micFrames: $0, appFrames: $1) }
+            verdict: { RecordingStartVerifier.verdict(micFrames: $0, appFrames: $1) },
+            micPollInterval: .milliseconds(20)
         )
     }
 
@@ -935,7 +941,19 @@ actor RecordingService: RecordingServiceProtocol {
         try throwIfStartCancelled()
         let sleep = startCheck.sleep
         let delay = startCheck.delay
-        let wait = Task { try await sleep(delay) }
+        let wait: Task<Void, any Error>
+        if let interval = startCheck.micPollInterval, interval > .zero {
+            wait = Task {
+                var waited = Duration.zero
+                while waited < delay, !self.isMicWritingForStartCheck() {
+                    let step = min(interval, delay - waited)
+                    try await sleep(step)
+                    waited += step
+                }
+            }
+        } else {
+            wait = Task { try await sleep(delay) }
+        }
         startCheckWait = wait
         defer { if startCheckWait == wait { startCheckWait = nil } }
         try await withTaskCancellationHandler {
@@ -944,6 +962,10 @@ actor RecordingService: RecordingServiceProtocol {
             wait.cancel()
         }
         try throwIfStartCancelled()
+    }
+
+    private func isMicWritingForStartCheck() -> Bool {
+        (currentFrameCounts().mic ?? 0) > 0
     }
 
     private func throwIfStartCancelled() throws {

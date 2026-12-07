@@ -384,6 +384,17 @@ struct AppShellView: View {
         }
     }
 
+    /// The live transcript of a recording that stopped and is still saving its end, so the
+    /// detail shows what was said at once and gains the last words when the save lands. Nil for
+    /// every other session.
+    static func endingTranscript(of session: any TranscribableSession) -> Transcript? {
+        guard let recording = session as? RecordingSession,
+              recording.status == .recorded,
+              recording.displayedTranscript == nil,
+              !recording.transcriptSegments.isEmpty else { return nil }
+        return NewSessionViewModel.liveTranscript(from: recording.transcriptSegments)
+    }
+
     private func sessionDetailView(
         for session: any TranscribableSession,
         onRestoreOriginal: (() async throws -> Void)?
@@ -393,7 +404,7 @@ struct AppShellView: View {
             aiProviderService: aiProviderService,
             audioPlayerViewModel: audioPlayerViewModel,
             autoScrollEnabled: $transcriptAutoScrollEnabled,
-            transcript: session.displayedTranscript,
+            transcript: session.displayedTranscript ?? Self.endingTranscript(of: session),
             store: appState.backgroundServices.speakerEmbeddingStore,
             aiTransformationRunner: appState.aiTransformationRunner,
             searchSeed: detailNavigation.searchSeed,

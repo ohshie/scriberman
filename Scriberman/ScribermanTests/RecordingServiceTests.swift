@@ -1614,6 +1614,46 @@ final class RecordingServiceTests {
         #expect(fixture.captureStarts.kinds == [expected, expected])
     }
 
+    @Test
+    func testStartCheckPassesOnceMicAudioIsWrittenWithoutWaitingOutItsDelay() async throws {
+        let slept = SleptDurations()
+        let fixture = try await makeFlagFixture(writesAudio: true, startCheck: RecordingService.StartCheck(
+            delay: .seconds(3_600),
+            sleep: { slept.append($0); try await Task.sleep(for: $0) },
+            verdict: RecordingService.StartCheck.standard.verdict,
+            micPollInterval: .milliseconds(5)
+        ))
+        defer { removeWorkspace(at: fixture.workspace.rootURL) }
+
+        _ = try await fixture.service.start(in: fixture.workspace, title: "Session")
+        _ = await fixture.service.stop()
+
+        #expect(slept.total < .seconds(60))
+    }
+
+    @Test
+    func testStartCheckWaitsOutItsDelayWhileNoMicAudioIsWritten() async throws {
+        let slept = SleptDurations()
+        let fixture = try await makeFlagFixture(writesAudio: false, startCheck: RecordingService.StartCheck(
+            delay: .milliseconds(30),
+            sleep: { slept.append($0) },
+            verdict: { _, _ in .healthy },
+            micPollInterval: .milliseconds(10)
+        ))
+        defer { removeWorkspace(at: fixture.workspace.rootURL) }
+
+        _ = try await fixture.service.start(in: fixture.workspace, title: "Session")
+        _ = await fixture.service.stop()
+
+        #expect(slept.total == .milliseconds(30))
+    }
+
+    @Test
+    func testStandardStartCheckPollsForMicAudio() {
+        #expect(RecordingService.StartCheck.standard.micPollInterval != nil)
+        #expect(RecordingService.StartCheck.standard.delay == .seconds(1))
+    }
+
     @Test(arguments: [true, false])
     func testFinalizationUsesTheTimelineModeTheRecordingStartedWith(timeline: Bool) async throws {
         let fixture = try await makeFlagFixture(flags: flags(timeline: timeline))
@@ -2068,4 +2108,12 @@ final class WallClock: @unchecked Sendable {
     private var _date = Date(timeIntervalSince1970: 1_800_000_000)
     var date: Date { lock.withLock { _date } }
     func advance(by seconds: TimeInterval) { lock.withLock { _date += seconds } }
+}
+
+/// Records the durations a start check sleeps, from any thread.
+private final class SleptDurations: @unchecked Sendable {
+    private let lock = NSLock()
+    private var durations: [Duration] = []
+    var total: Duration { lock.withLock { durations.reduce(.zero, +) } }
+    func append(_ duration: Duration) { lock.withLock { durations.append(duration) } }
 }
