@@ -389,9 +389,7 @@ struct AppShellView: View {
     /// every other session.
     static func endingTranscript(of session: any TranscribableSession) -> Transcript? {
         guard let recording = session as? RecordingSession,
-              recording.status == .recorded,
-              recording.displayedTranscript == nil,
-              !recording.transcriptSegments.isEmpty else { return nil }
+              recording.isSavingLiveTranscript else { return nil }
         return NewSessionViewModel.liveTranscript(from: recording.transcriptSegments)
     }
 

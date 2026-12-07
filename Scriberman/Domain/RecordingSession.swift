@@ -81,6 +81,12 @@ final class RecordingSession {
 
     var isTrimmed: Bool { originalMixdownURL != nil }
 
+    /// Whether the recording has stopped and its live transcript is still being saved: stopped,
+    /// with live segments persisted and no transcript yet. Lasts about a second after Stop.
+    var isSavingLiveTranscript: Bool {
+        status == .recorded && displayedTranscript == nil && !transcriptSegments.isEmpty
+    }
+
     /// Whether this recording's capture was interrupted and restarted at least once, so it
     /// contains an interval of silence where capture was dead.
     var wasCaptureInterrupted: Bool { (captureInterruptionCount ?? 0) > 0 }
