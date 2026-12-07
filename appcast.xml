@@ -4,16 +4,16 @@
         <title>Scriberman</title>
         <item>
             <title>1.2.1</title>
-            <pubDate>Mon, 07 Dec 2026 11:05:19 +0100</pubDate>
+            <pubDate>Mon, 07 Dec 2026 12:49:03 +0100</pubDate>
             <sparkle:channel>beta</sparkle:channel>
-            <sparkle:version>37</sparkle:version>
+            <sparkle:version>38</sparkle:version>
             <sparkle:shortVersionString>1.2.1</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <description><![CDATA[<h2>Scriberman 1.2.1</h2>
 <p>Scriberman 1.2.1 release.</p>
 ]]></description>
-            <enclosure url="https://github.com/ohshie/scriberman/releases/download/v1.2.1-beta.37/Scriberman-1.2.1-37-arm64.dmg" length="18281202" type="application/octet-stream" sparkle:edSignature="KS7GhDktyXQ82QiE5YTdt9zygmZn3ufdXJ/qR7YsdQ6CD2LcmIi2VCUZ8nLHPCtBBN5HdXPtU1knXwp3ByUnCg=="/>
+            <enclosure url="https://github.com/ohshie/scriberman/releases/download/v1.2.1-beta.38/Scriberman-1.2.1-38-arm64.dmg" length="18281407" type="application/octet-stream" sparkle:edSignature="C0E/K3WSEhEIZvbsntem8TrbbXpJsUmQ630WdmQBYeXv/pFOK4W9KHvDlWaGAdlh2NwneBcxOpiBjGbFNuNqCg=="/>
         </item>
     <item>
             <title>1.2.0</title>
