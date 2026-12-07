@@ -241,10 +241,14 @@ final class DictationService {
 
         if !levelHandlerInstalled {
             levelHandlerInstalled = true
+            // The tap reports a level for every chunk, about 50 a second. Each one used to be a
+            // main-actor task; the meter gets the loudest level of each interval instead.
+            let coalescer = LevelCoalescer(interval: Self.levelUpdateInterval)
             await captureSession.setLevelHandler { [weak self] level in
+                guard let peak = coalescer.offer(level) else { return }
                 Task { @MainActor [weak self] in
                     guard let self, self.state == .listening else { return }
-                    self.inputLevel = level
+                    self.inputLevel = peak
                 }
             }
         }
@@ -269,13 +273,19 @@ final class DictationService {
 
     // MARK: - Processing
 
+    /// How often the input level reaches the meter.
+    static let levelUpdateInterval: Duration = .milliseconds(66)
+    /// Progressive audio reaches the main actor in batches of this many samples (a quarter second),
+    /// not chunk by chunk. Passes are a second apart, so a pass starts at most this late.
+    static let progressiveBatchSamples = 4_000
+
+    /// The audio is collected off the main actor and handed over once, at release. Collected on it,
+    /// each chunk of about 20 ms waited for the main thread, and a busy main thread held the
+    /// transcription back by tens of seconds.
     private func startProcessing(stream: AsyncThrowingStream<[Float], Error>) {
         processingTask = Task { [weak self] in
-            var allSamples: [Float] = []
             do {
-                for try await samples in stream {
-                    allSamples.append(contentsOf: samples)
-                }
+                let allSamples = try await Self.collectAll(stream)
                 await self?.finishSession(samples: allSamples)
             } catch {
                 guard let self else { return }
@@ -382,9 +392,10 @@ final class DictationService {
     private func startProgressiveProcessing(stream: AsyncThrowingStream<[Float], Error>) {
         progressivePressCount += 1
         let press = ProgressivePress(id: progressivePressCount)
+        let batchSize = Self.progressiveBatchSamples
         processingTask = Task { [weak self] in
             do {
-                for try await samples in stream {
+                try await Self.forwardInBatches(stream, batchSize: batchSize) { samples in
                     press.samples.append(contentsOf: samples)
                     self?.scheduleProgressivePass(press)
                 }
@@ -398,6 +409,37 @@ final class DictationService {
                 self.lastOutcome = .failed(.captureFailed)
                 self.state = .idle
             }
+        }
+    }
+
+    /// Reads the whole stream off the main actor.
+    @concurrent
+    nonisolated static func collectAll(_ stream: AsyncThrowingStream<[Float], Error>) async throws -> [Float] {
+        var all: [Float] = []
+        for try await samples in stream {
+            all.append(contentsOf: samples)
+        }
+        return all
+    }
+
+    /// Reads the stream off the main actor and hands it to `deliver` in order, in batches of at
+    /// least `batchSize` samples, then the remainder. Returns after the last delivery.
+    @concurrent
+    nonisolated static func forwardInBatches(
+        _ stream: AsyncThrowingStream<[Float], Error>,
+        batchSize: Int,
+        deliver: @escaping @Sendable @MainActor ([Float]) -> Void
+    ) async throws {
+        var pending: [Float] = []
+        for try await samples in stream {
+            pending.append(contentsOf: samples)
+            guard pending.count >= batchSize else { continue }
+            let batch = pending
+            pending.removeAll(keepingCapacity: true)
+            await deliver(batch)
+        }
+        if !pending.isEmpty {
+            await deliver(pending)
         }
     }
 
@@ -540,6 +582,33 @@ final class DictationService {
         } catch {
             logger.error("ASR error: \(error.localizedDescription)")
             return nil
+        }
+    }
+}
+
+/// Passes on the loudest level offered in each interval, at most once an interval. Called from the
+/// audio conversion thread.
+final class LevelCoalescer: @unchecked Sendable {
+    private let interval: Duration
+    private let clock: @Sendable () -> ContinuousClock.Instant
+    private let lock = NSLock()
+    private var lastSent: ContinuousClock.Instant?
+    private var peak: Float = 0
+
+    init(interval: Duration, clock: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) {
+        self.interval = interval
+        self.clock = clock
+    }
+
+    /// The level to show now, or nil while the interval since the last one runs.
+    func offer(_ level: Float) -> Float? {
+        lock.withLock {
+            peak = max(peak, level)
+            let now = clock()
+            if let lastSent, now - lastSent < interval { return nil }
+            lastSent = now
+            defer { peak = 0 }
+            return peak
         }
     }
 }
