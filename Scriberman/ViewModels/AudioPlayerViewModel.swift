@@ -73,6 +73,7 @@ final class AudioPlayerViewModel {
                         duration = 0
                     }
                     isReady = true
+                    RenderDiagnostics.milestone("player.ready")
                 case .failed:
                     isReady = false
                     duration = 0
