@@ -164,13 +164,23 @@ struct TranscriptRowTests {
         #expect(!live.contains("audioSource: segment.audioSource"))
     }
 
+    /// A switch between two sessions with audio loads the new file. The bar stays for that load,
+    /// so the detail's bottom edge does not move.
+    @Test
+    func testThePlayerBarStaysWhileAFileThatExistsLoads() {
+        #expect(AudioPlayerBar.isShown(sessionHasAudio: true, isReady: false, hasPlayableFile: true))
+        #expect(AudioPlayerBar.isShown(sessionHasAudio: true, isReady: true, hasPlayableFile: true))
+    }
+
     /// The bar used to float a spinner and "Getting recording ready…" over a recording still being
     /// made — a progress report on a file nobody had asked for, in the place the player would go.
     @Test(.tags(.sourceLint))
     func testThePlayerBarIsAbsentUntilThereIsSomethingToPlay() throws {
         let bar = try source("../UI/AudioPlayerBar.swift")
 
-        #expect(bar.contains("if sessionHasAudio, viewModel.isReady {"))
+        #expect(bar.contains("if Self.isShown(sessionHasAudio: sessionHasAudio, isReady: viewModel.isReady, hasPlayableFile: hasPlayableFile) {"))
+        #expect(!AudioPlayerBar.isShown(sessionHasAudio: true, isReady: false, hasPlayableFile: false))
+        #expect(!AudioPlayerBar.isShown(sessionHasAudio: false, isReady: true, hasPlayableFile: true))
         // Assert on what it draws, not on words a comment can also contain.
         #expect(!bar.contains("Text(\"Getting recording ready…\")"))
         #expect(!bar.contains("ProgressView()"))

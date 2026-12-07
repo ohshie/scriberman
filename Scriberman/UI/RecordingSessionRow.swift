@@ -108,18 +108,18 @@ struct RecordingSessionRow: View {
                 }
 
         case .recorded:
-            Button("Transcribe", action: onTranscribe)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+            // Right after Stop the live transcript is still being saved; offering Transcribe for
+            // that second flashed a button that the saved transcript then took away.
+            if session.isSavingLiveTranscript {
+                workingIndicator
+            } else {
+                Button("Transcribe", action: onTranscribe)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
 
         case .converting, .transcribing, .retranscribing:
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("Working")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            workingIndicator
 
         case .done:
             statusIndicator
@@ -131,6 +131,16 @@ struct RecordingSessionRow: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
+        }
+    }
+
+    private var workingIndicator: some View {
+        HStack(spacing: 6) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Working")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
