@@ -18,8 +18,8 @@ struct AppShellView: View {
     @State private var isRestoringOriginal = false
     @State private var restoreFailedMemberCount: Int?
     private var isApplyingSessionEdit: Bool { isRestoringOriginal || spliceEditor?.isApplying == true }
-    @Query(sort: \RecordingSession.createdAt, order: .reverse) private var recordingSessions: [RecordingSession]
-    @Query(sort: \ImportedSession.createdAt, order: .reverse) private var importedSessions: [ImportedSession]
+    @Query(SessionListFetch.recordings) private var recordingSessions: [RecordingSession]
+    @Query(SessionListFetch.imported) private var importedSessions: [ImportedSession]
     @State private var selectedSession: JobsViewModel.SessionListItem?
     /// The detail column's navigation: the session, or a transformation pushed on it.
     @State private var detailNavigation = DetailNavigation()
@@ -220,6 +220,7 @@ struct AppShellView: View {
     }
 
     var body: some View {
+        let _ = RenderDiagnostics.body("AppShellView")
         presentedShell
         .onChange(of: scenePhase) { _, newPhase in
             guard newPhase == .active else {
@@ -239,6 +240,7 @@ struct AppShellView: View {
             if newValue != nil {
                 pendingDeletions.close()
             }
+            RenderDiagnostics.milestone("shell.selectionChanged")
             guard oldValue?.id != newValue?.id else {
                 return
             }
@@ -255,7 +257,7 @@ struct AppShellView: View {
             selectedTransformationID = nil
             detailCommandRequest = nil
             isRawMarkdownShown = false
-            detailNavigation.selectionChanged(to: newValue?.id)
+            detailNavigation.selectionChanged(to: newValue?.id.stringValue)
         }
         .onChange(of: appState.workspace) { closeSpliceEditor() }
         .onChange(of: detailNavigation.isSessionShown) { if !detailNavigation.isSessionShown { closeSpliceEditor() } }
@@ -382,6 +384,15 @@ struct AppShellView: View {
         }
     }
 
+    /// The live transcript of a recording that stopped and is still saving its end, so the
+    /// detail shows what was said at once and gains the last words when the save lands. Nil for
+    /// every other session.
+    static func endingTranscript(of session: any TranscribableSession) -> Transcript? {
+        guard let recording = session as? RecordingSession,
+              recording.isSavingLiveTranscript else { return nil }
+        return NewSessionViewModel.liveTranscript(from: recording.transcriptSegments)
+    }
+
     private func sessionDetailView(
         for session: any TranscribableSession,
         onRestoreOriginal: (() async throws -> Void)?
@@ -391,7 +402,7 @@ struct AppShellView: View {
             aiProviderService: aiProviderService,
             audioPlayerViewModel: audioPlayerViewModel,
             autoScrollEnabled: $transcriptAutoScrollEnabled,
-            transcript: session.displayedTranscript,
+            transcript: session.displayedTranscript ?? Self.endingTranscript(of: session),
             store: appState.backgroundServices.speakerEmbeddingStore,
             aiTransformationRunner: appState.aiTransformationRunner,
             searchSeed: detailNavigation.searchSeed,
@@ -953,7 +964,7 @@ struct AppShellView: View {
         let seed = appState.jobsViewModel.searchMatches[item.id].map {
             TranscriptSearchSeed(query: query, blockID: $0.blockID)
         }
-        detailNavigation.openSearchResult(itemID: item.id, seed: seed)
+        detailNavigation.openSearchResult(itemID: item.id.stringValue, seed: seed)
         selectedSession = item
     }
 

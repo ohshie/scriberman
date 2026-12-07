@@ -29,7 +29,20 @@ final class AudioPlayerViewModel {
         }
     }
 
+    /// Loads `url` unless it is already the loaded item, so a repeated call keeps the player as it
+    /// is. The player bar's `onAppear` sits on a `Group` whose content shows only once the item is
+    /// ready, and SwiftUI applies a `Group`'s modifiers to each member, so it fires again each time
+    /// the item becomes ready. A load that rebuilt the item there made a reload loop. A failed item
+    /// is loaded afresh.
     func load(url: URL) {
+        if url == loadedURL, let item = player.currentItem, item.status != .failed {
+            return
+        }
+        loadItem(url: url)
+    }
+
+    private func loadItem(url: URL) {
+        RenderDiagnostics.record("player.load")
         tearDownPlaybackEndedObserver()
         loadedURL = url
 
@@ -60,6 +73,7 @@ final class AudioPlayerViewModel {
                         duration = 0
                     }
                     isReady = true
+                    RenderDiagnostics.milestone("player.ready")
                 case .failed:
                     isReady = false
                     duration = 0
@@ -83,9 +97,10 @@ final class AudioPlayerViewModel {
     /// Loads the current URL again, so a file replaced on disk (by a trim or a restore) is played
     /// and its duration shown instead of the item built for the file it replaced.
     func reload() {
+        RenderDiagnostics.record("player.reload")
         guard let loadedURL else { return }
         stop()
-        load(url: loadedURL)
+        loadItem(url: loadedURL)
     }
 
     func play() {
@@ -113,6 +128,7 @@ final class AudioPlayerViewModel {
     }
 
     func stop() {
+        RenderDiagnostics.record("player.stop")
         pause()
         player.seek(to: .zero)
         currentTime = 0
@@ -120,6 +136,7 @@ final class AudioPlayerViewModel {
     }
 
     func clear() {
+        RenderDiagnostics.record("player.clear")
         stop()
         statusObservation = nil
         tearDownPlaybackEndedObserver()
@@ -138,6 +155,7 @@ final class AudioPlayerViewModel {
             guard let self, isScrubbing == false, pendingSeeks == 0 else {
                 return
             }
+            RenderDiagnostics.record(isPlaying ? "player.tick" : "player.tickWhilePaused")
 
             let seconds = time.seconds
             if seconds.isFinite {

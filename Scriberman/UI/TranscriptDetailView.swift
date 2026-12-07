@@ -137,7 +137,7 @@ struct TranscriptDetailView: View {
     private var observedTranscript: some View {
         transcriptScroll
         .onChange(of: inputTranscript) {
-            viewModel.refreshTranscript()
+            viewModel.refreshTranscript(fallback: inputTranscript)
         }
         .onChange(of: session.duration) {
             if (session as? RecordingSession)?.spliceGroupID != nil {
@@ -166,6 +166,7 @@ struct TranscriptDetailView: View {
     }
 
     var body: some View {
+        let _ = RenderDiagnostics.body("TranscriptDetailView")
         observedTranscript
         .safeAreaBar(edge: .bottom) {
             if isSearchVisible {

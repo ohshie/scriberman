@@ -385,7 +385,7 @@ final class JobsViewModelTests {
         )
 
         #expect(items.count == 1)
-        #expect(items.first?.id == "recording:\(carries.id.uuidString)")
+        #expect(items.first?.id == .recording(carries.id))
     }
 
     /// Union, not intersection: a recording carrying either selected tag matches, and one carrying
@@ -407,7 +407,7 @@ final class JobsViewModelTests {
         )
 
         #expect(items.count == 2)
-        #expect(!items.contains { $0.id == "recording:\(neither.id.uuidString)" })
+        #expect(!items.contains { $0.id == .recording(neither.id) })
     }
 
     /// The default tag is never alongside another, so its chip finds exactly the recordings the
@@ -427,7 +427,7 @@ final class JobsViewModelTests {
         )
 
         #expect(items.count == 1)
-        #expect(items.first?.id == "recording:\(untagged.id.uuidString)")
+        #expect(items.first?.id == .recording(untagged.id))
     }
 
     /// Imported and pending sessions carry no tags, so a filtered list cannot contain them.
@@ -468,7 +468,7 @@ final class JobsViewModelTests {
 
         // The selection-preserving branch does not override an explicit filter.
         #expect(items.count == 1)
-        #expect(items.first?.id == "recording:\(matching.id.uuidString)")
+        #expect(items.first?.id == .recording(matching.id))
     }
 
     /// A tag no recording carries has no chip, so a selection naming only such tags cannot be
@@ -515,7 +515,7 @@ final class JobsViewModelTests {
         )
 
         #expect(items.count == 1)
-        #expect(items.first?.id == "recording:\(carries.id.uuidString)")
+        #expect(items.first?.id == .recording(carries.id))
     }
 
     @Test
@@ -749,7 +749,7 @@ final class JobsViewModelTests {
         let items = viewModel.sessionItems(recordingSessions: [match, other], importedSessions: [], preserving: nil)
 
         #expect(items.count == 1)
-        #expect(items.first?.id == "recording:\(match.id.uuidString)")
+        #expect(items.first?.id == .recording(match.id))
     }
 
     @Test
@@ -761,7 +761,7 @@ final class JobsViewModelTests {
         let items = viewModel.sessionItems(recordingSessions: [match, other], importedSessions: [], preserving: nil)
 
         #expect(items.count == 1)
-        #expect(items.first?.id == "recording:\(match.id.uuidString)")
+        #expect(items.first?.id == .recording(match.id))
     }
 
     @Test
@@ -777,7 +777,7 @@ final class JobsViewModelTests {
         let items = viewModel.sessionItems(recordingSessions: [], importedSessions: [imported], preserving: nil)
 
         #expect(items.count == 1)
-        #expect(items.first?.id == "imported:\(imported.id.uuidString)")
+        #expect(items.first?.id == .imported(imported.id))
     }
 
     /// A session matching on both is still one row, reported as a transcript match — the one a
@@ -852,7 +852,7 @@ final class JobsViewModelTests {
         )
 
         #expect(items.count == 1)
-        #expect(items.first?.id == "recording:\(taggedAndMatching.id.uuidString)")
+        #expect(items.first?.id == .recording(taggedAndMatching.id))
     }
 
     /// The same AND from the other direction: a query alone reaches sessions the tag filter would
@@ -875,6 +875,18 @@ final class JobsViewModelTests {
     }
 
     // MARK: - Search: snippets and match locations
+
+    @Test
+    func testWithoutAQueryTheRevisionIgnoresContent() {
+        let session = makeSearchableSession(day: 20, title: "Standup", spokenText: "migration next week")
+        let items: [JobsViewModel.SessionListItem] = [.recording(session)]
+        let before = viewModel.searchContentRevision(for: items)
+
+        let replacement = TranscriptSegment(speakerId: "A", text: "moved", startTime: 0, endTime: 1)
+        session.retranscript = Transcript(fullText: replacement.text, segments: [replacement], speakers: [])
+
+        #expect(viewModel.searchContentRevision(for: items) == before)
+    }
 
     @Test
     func testContentChangeRefreshesMatchesWithAnUnchangedQuery() async throws {
@@ -917,7 +929,7 @@ final class JobsViewModelTests {
         let items = viewModel.sessionItems(recordingSessions: [session], importedSessions: [], preserving: nil)
         await viewModel.updateSearchMatches(for: items, debounce: .zero)
 
-        let match = viewModel.searchMatches["recording:\(session.id.uuidString)"]
+        let match = viewModel.searchMatches[.recording(session.id)]
         #expect(match != nil)
         #expect(match?.snippet.text.contains("migration") == true)
     }
@@ -979,7 +991,7 @@ final class JobsViewModelTests {
         let items = viewModel.sessionItems(recordingSessions: [session], importedSessions: [], preserving: nil)
         await viewModel.updateSearchMatches(for: items, debounce: .zero)
 
-        let match = viewModel.searchMatches["recording:\(session.id.uuidString)"]
+        let match = viewModel.searchMatches[.recording(session.id)]
         #expect(match?.snippet.text.contains("second pass") == true)
     }
 

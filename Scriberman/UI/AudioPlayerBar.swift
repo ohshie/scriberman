@@ -7,6 +7,9 @@ struct AudioPlayerBar: View {
     let onResumeScroll: (() -> Void)?
 
     @State private var previousMixdownURL: String?
+    /// Whether the mixdown file exists, so the bar is about to have something to play. Checked when
+    /// the URL changes, not on every body pass: the body runs on every playback tick.
+    @State private var hasPlayableFile = false
 
     init(
         viewModel: AudioPlayerViewModel,
@@ -21,14 +24,19 @@ struct AudioPlayerBar: View {
     }
 
     var body: some View {
+        let _ = RenderDiagnostics.body("AudioPlayerBar")
         Group {
             // Nothing until there is something to play. The bar used to float a spinner and
             // "Getting recording ready…" over the recording, which is a progress report on a file
             // nobody asked for yet — the recording itself is what the window is showing.
-            if sessionHasAudio, viewModel.isReady {
+            //
+            // Once the file exists the bar stays while it loads, controls disabled. Removing it
+            // for the load moved the detail's bottom edge on every switch between sessions.
+            if Self.isShown(sessionHasAudio: sessionHasAudio, isReady: viewModel.isReady, hasPlayableFile: hasPlayableFile) {
                 HStack(spacing: 12) {
                     readyContent
                 }
+                .disabled(!viewModel.isReady)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 .glassEffect(.regular, in: .capsule)
@@ -37,6 +45,7 @@ struct AudioPlayerBar: View {
             }
         }
         .onAppear {
+            RenderDiagnostics.record("playerBar.appear")
             previousMixdownURL = mixdownURL
             loadMixdownIfAvailable()
         }
@@ -44,6 +53,11 @@ struct AudioPlayerBar: View {
             previousMixdownURL = mixdownURL
             loadMixdownIfAvailable()
         }
+    }
+
+    /// Shown while there is audio to play, and while a file that exists is still loading.
+    static func isShown(sessionHasAudio: Bool, isReady: Bool, hasPlayableFile: Bool) -> Bool {
+        sessionHasAudio && (isReady || hasPlayableFile)
     }
 
     private var readyContent: some View {
@@ -102,14 +116,17 @@ struct AudioPlayerBar: View {
 
     private func loadMixdownIfAvailable() {
         guard let mixdownURL, mixdownURL.isEmpty == false else {
+            hasPlayableFile = false
             return
         }
 
         let url = URL(fileURLWithPath: mixdownURL)
         guard FileManager.default.fileExists(atPath: url.path) else {
+            hasPlayableFile = false
             return
         }
 
+        hasPlayableFile = true
         viewModel.load(url: url)
     }
 }
