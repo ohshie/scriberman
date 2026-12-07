@@ -18,8 +18,8 @@ struct AppShellView: View {
     @State private var isRestoringOriginal = false
     @State private var restoreFailedMemberCount: Int?
     private var isApplyingSessionEdit: Bool { isRestoringOriginal || spliceEditor?.isApplying == true }
-    @Query(sort: \RecordingSession.createdAt, order: .reverse) private var recordingSessions: [RecordingSession]
-    @Query(sort: \ImportedSession.createdAt, order: .reverse) private var importedSessions: [ImportedSession]
+    @Query(SessionListFetch.recordings) private var recordingSessions: [RecordingSession]
+    @Query(SessionListFetch.imported) private var importedSessions: [ImportedSession]
     @State private var selectedSession: JobsViewModel.SessionListItem?
     /// The detail column's navigation: the session, or a transformation pushed on it.
     @State private var detailNavigation = DetailNavigation()
@@ -257,7 +257,7 @@ struct AppShellView: View {
             selectedTransformationID = nil
             detailCommandRequest = nil
             isRawMarkdownShown = false
-            detailNavigation.selectionChanged(to: newValue?.id)
+            detailNavigation.selectionChanged(to: newValue?.id.stringValue)
         }
         .onChange(of: appState.workspace) { closeSpliceEditor() }
         .onChange(of: detailNavigation.isSessionShown) { if !detailNavigation.isSessionShown { closeSpliceEditor() } }
@@ -955,7 +955,7 @@ struct AppShellView: View {
         let seed = appState.jobsViewModel.searchMatches[item.id].map {
             TranscriptSearchSeed(query: query, blockID: $0.blockID)
         }
-        detailNavigation.openSearchResult(itemID: item.id, seed: seed)
+        detailNavigation.openSearchResult(itemID: item.id.stringValue, seed: seed)
         selectedSession = item
     }
 

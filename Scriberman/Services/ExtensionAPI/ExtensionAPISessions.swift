@@ -134,7 +134,7 @@ final class ExtensionAPISessionCatalog {
 
     private static func ordered(_ items: [JobsViewModel.SessionListItem]) -> [JobsViewModel.SessionListItem] {
         items.sorted { lhs, rhs in
-            lhs.createdAt != rhs.createdAt ? lhs.createdAt > rhs.createdAt : lhs.id < rhs.id
+            lhs.createdAt != rhs.createdAt ? lhs.createdAt > rhs.createdAt : lhs.id.stringValue < rhs.id.stringValue
         }
     }
 
@@ -155,7 +155,7 @@ final class ExtensionAPISessionCatalog {
             tags = []
         }
         return ExtensionAPISessionRow(
-            id: item.id,
+            id: item.id.stringValue,
             title: session.title,
             createdAt: formatDate(session.createdAt),
             duration: session.duration,
