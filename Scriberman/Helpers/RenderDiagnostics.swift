@@ -56,6 +56,73 @@ struct RenderTally {
     }
 }
 
+/// Measures how long the main thread stays busy between waits for events.
+///
+/// The main run loop reports each wake and each return to waiting. Iterations separated by waits
+/// shorter than `mergeGap` form one span, since a click is often handled over several iterations.
+/// A span closes at the first wake after a longer wait, and is reported when its busy time reaches
+/// `threshold`, with the events recorded during it. Pure, so it is testable without a run loop.
+struct MainThreadBusyTracker {
+    struct Span: Equatable {
+        let busy: Double
+        let wall: Double
+        let counts: [String: Int]
+
+        var line: String {
+            let events = counts
+                .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }
+                .joined(separator: " ")
+            return "busy \(String(format: "%.2f", busy)) s of \(String(format: "%.2f", wall)) s: \(events)"
+        }
+    }
+
+    let mergeGap: Double
+    let threshold: Double
+    private var spanStart: Double?
+    private var iterationStart: Double?
+    private var lastSleep: Double?
+    private var busy: Double = 0
+    private var counts: [String: Int] = [:]
+
+    init(mergeGap: Double = 0.05, threshold: Double = 0.25) {
+        self.mergeGap = mergeGap
+        self.threshold = threshold
+    }
+
+    /// The main thread woke at `now`. Returns the span this wake closes, when it was long enough.
+    mutating func wake(at now: Double) -> Span? {
+        var span: Span?
+        if let start = spanStart, let slept = lastSleep, now - slept >= mergeGap {
+            if busy >= threshold {
+                span = Span(busy: busy, wall: slept - start, counts: counts)
+            }
+            spanStart = nil
+            busy = 0
+            counts = [:]
+        }
+        if spanStart == nil {
+            spanStart = now
+        }
+        iterationStart = now
+        return span
+    }
+
+    /// The main thread went back to waiting at `now`.
+    mutating func sleep(at now: Double) {
+        if let start = iterationStart {
+            busy += now - start
+        }
+        iterationStart = nil
+        lastSleep = now
+    }
+
+    mutating func record(_ event: String) {
+        guard spanStart != nil else { return }
+        counts[event, default: 0] += 1
+    }
+}
+
 /// Logs render storms: windows where a view re-evaluated its body far more often than an idle
 /// window needs, with the saves and player events counted in the same window.
 ///
@@ -64,13 +131,23 @@ struct RenderTally {
 enum RenderDiagnostics {
     private static let logger = Logger(subsystem: "Scriberman", category: "RenderDiagnostics")
     private static var tally = RenderTally()
+    private static var busyTracker = MainThreadBusyTracker()
     private static var saveObserver: NSObjectProtocol?
+    private static var runLoopObserver: CFRunLoopObserver?
 
     static func body(_ view: String) {
         record(RenderTally.bodyPrefix + view)
     }
 
+    /// Logs `event` at once, so the log's timestamps mark the moments a slow action runs between,
+    /// and counts it like `record(_:)`.
+    static func milestone(_ event: String) {
+        logger.notice("Milestone \(event, privacy: .public)")
+        record(event)
+    }
+
     static func record(_ event: String) {
+        busyTracker.record(event)
         guard let summary = tally.record(event, at: ProcessInfo.processInfo.systemUptime) else {
             return
         }
@@ -79,8 +156,10 @@ enum RenderDiagnostics {
         )
     }
 
-    /// Counts every SwiftData save by the entities it touched.
+    /// Counts every SwiftData save by the entities it touched, and watches the main run loop for
+    /// spans of work long enough to notice.
     static func start() {
+        startRunLoopObserver()
         guard saveObserver == nil else { return }
         saveObserver = NotificationCenter.default.addObserver(
             forName: ModelContext.didSave,
@@ -92,6 +171,27 @@ enum RenderDiagnostics {
                 record(event)
             }
         }
+    }
+
+    private static func startRunLoopObserver() {
+        guard runLoopObserver == nil else { return }
+        let activities = CFRunLoopActivity.afterWaiting.rawValue | CFRunLoopActivity.beforeWaiting.rawValue
+        let observer = CFRunLoopObserverCreateWithHandler(nil, activities, true, 0) { _, activity in
+            let now = ProcessInfo.processInfo.systemUptime
+            MainActor.assumeIsolated {
+                if activity == .afterWaiting {
+                    if let span = busyTracker.wake(at: now) {
+                        logger.notice(
+                            "Main thread \(span.line, privacy: .public), app active=\(NSApp.isActive, privacy: .public)"
+                        )
+                    }
+                } else {
+                    busyTracker.sleep(at: now)
+                }
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        runLoopObserver = observer
     }
 
     nonisolated static func saveEvent(_ userInfo: [AnyHashable: Any]?) -> String {

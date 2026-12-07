@@ -240,7 +240,7 @@ struct AppShellView: View {
             if newValue != nil {
                 pendingDeletions.close()
             }
-            RenderDiagnostics.record("shell.selectionChanged")
+            RenderDiagnostics.milestone("shell.selectionChanged")
             guard oldValue?.id != newValue?.id else {
                 return
             }

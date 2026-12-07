@@ -244,16 +244,20 @@ final class CaptureCoordinator {
             await withCheckedContinuation { endingWaiters.append($0) }
             return session(sessionID, in: context)
         }
+        RenderDiagnostics.milestone("capture.stopRequested")
         if isPreparingStart { isPreparedStartCancelled = true }
         let fallbackID = startedSession?.id
         let events = await recordingService.events()
         await recordingService.stop()
+        RenderDiagnostics.milestone("capture.serviceStopped")
         let ended = await Self.ending(in: events)
         let sessionID = ended.wasRecording ? ended.ending?.sessionID ?? fallbackID : nil
         if ended.wasRecording {
             await finish(sessionID: sessionID, error: ended.ending?.error, context: context)
+            RenderDiagnostics.milestone("capture.finished")
         }
         await settle()
+        RenderDiagnostics.milestone("capture.settled")
         return session(sessionID, in: context)
     }
 
