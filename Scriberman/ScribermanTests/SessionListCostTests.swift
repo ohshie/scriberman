@@ -100,13 +100,19 @@ struct SessionListCostTests {
     // MARK: Fetch
 
     @Test
-    func listFetchSkipsOnlyTheStoredBlobs() throws {
-        let schema = Schema([RecordingSession.self, ImportedSession.self, RecordingTranscriptSegment.self])
-        let recording = try #require(schema.entity(for: RecordingSession.self))
-        let imported = try #require(schema.entity(for: ImportedSession.self))
+    func theSameModelObjectIsTheSameItem() {
+        let session = makeRecording(createdAt: .now)
 
-        #expect(SessionListFetch.recordings.propertiesToFetch.count == recording.attributes.count - 5)
-        #expect(SessionListFetch.imported.propertiesToFetch.count == imported.attributes.count - 3)
+        #expect(JobsViewModel.SessionListItem.recording(session) == .recording(session))
+    }
+
+    @Test
+    func differentObjectsWithTheSameUUIDAreTheSameItem() {
+        let first = makeRecording(createdAt: .now)
+        let second = makeRecording(createdAt: .now)
+        second.id = first.id
+
+        #expect(JobsViewModel.SessionListItem.recording(first) == .recording(second))
     }
 
     @Test

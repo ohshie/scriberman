@@ -224,8 +224,9 @@ final class TranscriptDetailViewModel {
 
     /// Picks up a change to the session's displayed transcript made elsewhere: a retranscription or
     /// a restore. After a speaker edit made here this is a no-op, the session already holds it.
-    func refreshTranscript() {
-        shownTranscript = session.displayedTranscript
+    /// Shows the session's displayed transcript, or `fallback` while the session has none.
+    func refreshTranscript(fallback: Transcript? = nil) {
+        shownTranscript = session.displayedTranscript ?? fallback
         searchState.update(blocks: blocks)
     }
 

@@ -137,7 +137,7 @@ struct TranscriptDetailView: View {
     private var observedTranscript: some View {
         transcriptScroll
         .onChange(of: inputTranscript) {
-            viewModel.refreshTranscript()
+            viewModel.refreshTranscript(fallback: inputTranscript)
         }
         .onChange(of: session.duration) {
             if (session as? RecordingSession)?.spliceGroupID != nil {
