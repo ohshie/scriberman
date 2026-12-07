@@ -29,7 +29,19 @@ final class AudioPlayerViewModel {
         }
     }
 
+    /// Loads `url` unless it is already the loaded item, so a repeated call keeps the player as it
+    /// is. The player bar's `onAppear` sits on a `Group` whose content shows only once the item is
+    /// ready, and SwiftUI applies a `Group`'s modifiers to each member, so it fires again each time
+    /// the item becomes ready. A load that rebuilt the item there made a reload loop. A failed item
+    /// is loaded afresh.
     func load(url: URL) {
+        if url == loadedURL, let item = player.currentItem, item.status != .failed {
+            return
+        }
+        loadItem(url: url)
+    }
+
+    private func loadItem(url: URL) {
         RenderDiagnostics.record("player.load")
         tearDownPlaybackEndedObserver()
         loadedURL = url
@@ -87,7 +99,7 @@ final class AudioPlayerViewModel {
         RenderDiagnostics.record("player.reload")
         guard let loadedURL else { return }
         stop()
-        load(url: loadedURL)
+        loadItem(url: loadedURL)
     }
 
     func play() {
