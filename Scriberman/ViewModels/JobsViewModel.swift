@@ -53,8 +53,17 @@ final class JobsViewModel {
             }
         }
 
+        /// The same model object is the same item, decided without reading either id. SwiftUI
+        /// compares the whole list on every update, and each id read goes through SwiftData.
         static func == (lhs: SessionListItem, rhs: SessionListItem) -> Bool {
-            lhs.id == rhs.id
+            switch (lhs, rhs) {
+            case (.recording(let left), .recording(let right)) where left === right:
+                return true
+            case (.imported(let left), .imported(let right)) where left === right:
+                return true
+            default:
+                return lhs.id == rhs.id
+            }
         }
 
         func hash(into hasher: inout Hasher) {
@@ -900,32 +909,14 @@ struct SessionSectionsCache {
     }
 }
 
-/// The session list's fetches. They skip the stored transcripts and transformations: the list
-/// shows none of them, and sorting rows that carry them made SQLite spill its sort to disk on the
-/// main thread. A skipped attribute is still read on access, at the cost of its own fetch
-/// (`FetchDescriptor.propertiesToFetch`). Search reads `searchableText`, which is fetched.
+/// The session list's fetches, newest first. Transcript blobs live in `RecordingSessionContent`
+/// and `ImportedSessionContent`, so these rows stay small enough to sort in memory.
 enum SessionListFetch {
     static var recordings: FetchDescriptor<RecordingSession> {
-        var descriptor = FetchDescriptor<RecordingSession>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
-        descriptor.propertiesToFetch = [
-            \.id, \.createdAt, \.duration, \.micAudioURL, \.appAudioURL, \.screenVideoURL, \.mixdownURL,
-            \.title, \.capturedAppName, \.statusRawValue, \.errorMessage, \.screenCaptureWarning,
-            \.appAudioMissing, \.captureInterruptionCount, \.captureWriteFailureCount,
-            \.partiallyCoveredSources, \.mixdownAttemptCountValue, \.screenMuxState,
-            \.videoStartHostTimeNanos, \.audioAnchorHostTimeNanos, \.screenMuxAttemptCountValue,
-            \.audioSyncTimelineMixdownEnabled, \.audioSyncUnifiedCaptureEnabled,
-            \.audioSyncCaptureHealthRecoveryEnabled, \.searchableText, \.originalMixdownURL,
-            \.originalScreenVideoURL, \.trimEnd, \.spliceGroupID,
-        ]
-        return descriptor
+        FetchDescriptor<RecordingSession>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
     }
 
     static var imported: FetchDescriptor<ImportedSession> {
-        var descriptor = FetchDescriptor<ImportedSession>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
-        descriptor.propertiesToFetch = [
-            \.id, \.createdAt, \.duration, \.mixdownURL, \.title, \.originalFileName, \.originalFormat,
-            \.statusRawValue, \.errorMessage, \.searchableText,
-        ]
-        return descriptor
+        FetchDescriptor<ImportedSession>(sortBy: [SortDescriptor(\.createdAt, order: .reverse)])
     }
 }

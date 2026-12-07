@@ -10,7 +10,7 @@ struct ScribermanApp: App {
 
     private static let appModelContainer: ModelContainer = {
         do {
-            return try ModelContainer(for: RecordingSession.self, ImportedSession.self, RecordingTranscriptSegment.self, SpeakerProfile.self, SpeakerVoiceprint.self, RecordingTag.self)
+            return try ModelContainer(for: RecordingSession.self, ImportedSession.self, RecordingTranscriptSegment.self, SpeakerProfile.self, SpeakerVoiceprint.self, RecordingTag.self, RecordingSessionContent.self, ImportedSessionContent.self)
         } catch {
             fatalError("Failed to initialize app model container: \(error.localizedDescription)")
         }
@@ -49,6 +49,18 @@ struct ScribermanApp: App {
             // Not fatal. `TagService.applyDefaultTag` seeds on demand, so a failure here costs the
             // backfill of existing recordings, not the invariant for new ones.
             logger.error("Preparing tags failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Moves transcript blobs out of session rows, so the session list's fetch stops carrying them.
+    /// A failure leaves them where they were, readable as before; retried at the next launch.
+    private static func moveInlineSessionContent(in context: ModelContext) {
+        let logger = Logger(subsystem: "Scriberman", category: "ScribermanApp")
+        do {
+            try SessionContentMigration.moveInlineContent(in: context)
+        } catch {
+            context.rollback()
+            logger.error("Moving session content failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -136,6 +148,7 @@ struct ScribermanApp: App {
                     appState.appIconPreferences.apply()
                     appState.extensionAPI.start()
                     ScribermanApp.prepareTags(in: modelContainer.mainContext)
+                    ScribermanApp.moveInlineSessionContent(in: modelContainer.mainContext)
                     ScribermanApp.prepareSearchText(in: modelContainer.mainContext)
                     ScribermanApp.removeOrphanedTranscriptSegments(in: modelContainer.mainContext)
                     ScribermanApp.resetSpeakerMemoryIfVoiceprintSpaceChanged(in: modelContainer.mainContext)

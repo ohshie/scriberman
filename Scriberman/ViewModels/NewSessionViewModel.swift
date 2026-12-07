@@ -521,7 +521,21 @@ final class NewSessionViewModel: RecordingParticipant {
         to session: RecordingSession,
         speakerEmbeddings: [String: [Float]]
     ) {
-        let finalSegments = session.transcriptSegments
+        session.transcript = Self.liveTranscript(
+            from: session.transcriptSegments,
+            speakerEmbeddings: speakerEmbeddings
+        )
+        session.status = .done
+    }
+
+    /// The transcript of a recording's persisted final segments, in time order, with a speaker per
+    /// speaker ID. Saved as the session's transcript when the recording ends, and shown while the
+    /// end is still being saved.
+    static func liveTranscript(
+        from persistedSegments: [RecordingTranscriptSegment],
+        speakerEmbeddings: [String: [Float]] = [:]
+    ) -> Transcript {
+        let finalSegments = persistedSegments
             .filter(\.isFinal)
             .sorted {
                 if $0.startTime == $1.startTime {
@@ -540,19 +554,16 @@ final class NewSessionViewModel: RecordingParticipant {
                     isFinal: $0.isFinal
                 )
             }
-        
+
         if finalSegments.isEmpty {
-            let transcript = Transcript(
+            return Transcript(
                 fullText: "",
                 segments: [],
                 speakers: [],
                 voiceprintSpace: VoiceprintSpace.current
             )
-            session.transcript = transcript
-            session.status = .done
-            return
         }
-        
+
         let speakerIds = Array(Set(finalSegments.map { $0.speakerId })).sorted()
         let speakers = speakerIds.enumerated().map { index, id in
             // "speaker_N" IDs come from the live diarizer; "unknown" is the fallback
@@ -567,15 +578,13 @@ final class NewSessionViewModel: RecordingParticipant {
 
         let presentSpeakerIds = Set(speakerIds)
         let embeddings = speakerEmbeddings.filter { presentSpeakerIds.contains($0.key) }
-        let transcript = Transcript(
+        return Transcript(
             fullText: Transcript.fullText(joining: finalSegments),
             segments: finalSegments,
             speakers: speakers,
             speakerEmbeddings: embeddings.isEmpty ? nil : embeddings,
             voiceprintSpace: VoiceprintSpace.current
         )
-        session.transcript = transcript
-        session.status = .done
     }
 
     private func enforceAppAudioSelectionForCurrentPermissions() {

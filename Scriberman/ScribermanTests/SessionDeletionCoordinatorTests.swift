@@ -441,7 +441,8 @@ final class SessionDeletionCoordinatorTests {
     // MARK: - Undo and redo
 
     /// Every stored attribute of the three models, with how to tell an original from its restored
-    /// copy. A stored property added to any of them fails `testEveryStoredAttributeIsListedForTheRoundTrip`
+    /// copy. The `inline…` columns are compared through the accessors that read the content models,
+    /// whose attributes `contentAttributeNames` lists. A stored property added to any of them fails `testEveryStoredAttributeIsListedForTheRoundTrip`
     /// until it is listed here, and then fails the round-trip test until the snapshot carries it.
     private static let recordingAttributes: [String: (RecordingSession, RecordingSession) -> Bool] = [
         "id": same(\.id),
@@ -468,14 +469,14 @@ final class SessionDeletionCoordinatorTests {
         "audioSyncTimelineMixdownEnabled": same(\.audioSyncTimelineMixdownEnabled),
         "audioSyncUnifiedCaptureEnabled": same(\.audioSyncUnifiedCaptureEnabled),
         "audioSyncCaptureHealthRecoveryEnabled": same(\.audioSyncCaptureHealthRecoveryEnabled),
-        "transcriptData": same(\.transcriptData),
-        "retranscriptData": same(\.retranscriptData),
-        "aiTransformationsData": same(\.aiTransformationsData),
+        "inlineTranscriptData": same(\.transcriptData),
+        "inlineRetranscriptData": same(\.retranscriptData),
+        "inlineAiTransformationsData": same(\.aiTransformationsData),
         "searchableText": same(\.searchableText),
         "originalMixdownURL": same(\.originalMixdownURL),
         "originalScreenVideoURL": same(\.originalScreenVideoURL),
-        "originalTranscriptData": same(\.originalTranscriptData),
-        "originalRetranscriptData": same(\.originalRetranscriptData),
+        "inlineOriginalTranscriptData": same(\.originalTranscriptData),
+        "inlineOriginalRetranscriptData": same(\.originalRetranscriptData),
         "trimEnd": same(\.trimEnd),
         "spliceGroupID": same(\.spliceGroupID),
     ]
@@ -490,9 +491,9 @@ final class SessionDeletionCoordinatorTests {
         "originalFormat": same(\.originalFormat),
         "statusRawValue": same(\.statusRawValue),
         "errorMessage": same(\.errorMessage),
-        "transcriptData": same(\.transcriptData),
-        "retranscriptData": same(\.retranscriptData),
-        "aiTransformationsData": same(\.aiTransformationsData),
+        "inlineTranscriptData": same(\.transcriptData),
+        "inlineRetranscriptData": same(\.retranscriptData),
+        "inlineAiTransformationsData": same(\.aiTransformationsData),
         "searchableText": same(\.searchableText),
     ]
 
@@ -512,7 +513,10 @@ final class SessionDeletionCoordinatorTests {
     }
 
     private static func storedAttributeNames(of entityName: String) -> Set<String> {
-        let schema = Schema([RecordingSession.self, ImportedSession.self, RecordingTranscriptSegment.self])
+        let schema = Schema([
+            RecordingSession.self, ImportedSession.self, RecordingTranscriptSegment.self,
+            RecordingSessionContent.self, ImportedSessionContent.self,
+        ])
         let entity = schema.entities.first { $0.name == entityName }
         return Set(entity?.attributes.map(\.name) ?? [])
     }
@@ -522,6 +526,13 @@ final class SessionDeletionCoordinatorTests {
         #expect(Self.storedAttributeNames(of: "RecordingSession") == Set(Self.recordingAttributes.keys))
         #expect(Self.storedAttributeNames(of: "ImportedSession") == Set(Self.importedAttributes.keys))
         #expect(Self.storedAttributeNames(of: "RecordingTranscriptSegment") == Set(Self.segmentAttributes.keys))
+        #expect(Self.storedAttributeNames(of: "RecordingSessionContent") == [
+            "transcriptData", "retranscriptData", "aiTransformationsData",
+            "originalTranscriptData", "originalRetranscriptData",
+        ])
+        #expect(Self.storedAttributeNames(of: "ImportedSessionContent") == [
+            "transcriptData", "retranscriptData", "aiTransformationsData",
+        ])
     }
 
     /// A recording with every stored attribute set to something other than its default.
@@ -624,14 +635,14 @@ final class SessionDeletionCoordinatorTests {
         case "audioSyncTimelineMixdownEnabled": copy.audioSyncTimelineMixdownEnabled = source.audioSyncTimelineMixdownEnabled
         case "audioSyncUnifiedCaptureEnabled": copy.audioSyncUnifiedCaptureEnabled = source.audioSyncUnifiedCaptureEnabled
         case "audioSyncCaptureHealthRecoveryEnabled": copy.audioSyncCaptureHealthRecoveryEnabled = source.audioSyncCaptureHealthRecoveryEnabled
-        case "transcriptData": copy.transcriptData = source.transcriptData
-        case "retranscriptData": copy.retranscriptData = source.retranscriptData
-        case "aiTransformationsData": copy.aiTransformationsData = source.aiTransformationsData
+        case "inlineTranscriptData": copy.transcriptData = source.transcriptData
+        case "inlineRetranscriptData": copy.retranscriptData = source.retranscriptData
+        case "inlineAiTransformationsData": copy.aiTransformationsData = source.aiTransformationsData
         case "searchableText": copy.searchableText = source.searchableText
         case "originalMixdownURL": copy.originalMixdownURL = source.originalMixdownURL
         case "originalScreenVideoURL": copy.originalScreenVideoURL = source.originalScreenVideoURL
-        case "originalTranscriptData": copy.originalTranscriptData = source.originalTranscriptData
-        case "originalRetranscriptData": copy.originalRetranscriptData = source.originalRetranscriptData
+        case "inlineOriginalTranscriptData": copy.originalTranscriptData = source.originalTranscriptData
+        case "inlineOriginalRetranscriptData": copy.originalRetranscriptData = source.originalRetranscriptData
         case "trimEnd": copy.trimEnd = source.trimEnd
         case "spliceGroupID": copy.spliceGroupID = source.spliceGroupID
         default: Issue.record("No copy for stored attribute \(name)")
@@ -703,9 +714,9 @@ final class SessionDeletionCoordinatorTests {
         case "originalFormat": copy.originalFormat = source.originalFormat
         case "statusRawValue": copy.statusRawValue = source.statusRawValue
         case "errorMessage": copy.errorMessage = source.errorMessage
-        case "transcriptData": copy.transcriptData = source.transcriptData
-        case "retranscriptData": copy.retranscriptData = source.retranscriptData
-        case "aiTransformationsData": copy.aiTransformationsData = source.aiTransformationsData
+        case "inlineTranscriptData": copy.transcriptData = source.transcriptData
+        case "inlineRetranscriptData": copy.retranscriptData = source.retranscriptData
+        case "inlineAiTransformationsData": copy.aiTransformationsData = source.aiTransformationsData
         case "searchableText": copy.searchableText = source.searchableText
         default: Issue.record("No copy for stored attribute \(name)")
         }
