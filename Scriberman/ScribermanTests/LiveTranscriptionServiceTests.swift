@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreML
 import Foundation
 import FluidAudio
@@ -2980,5 +2981,250 @@ extension LivePauseEndToEndTests {
             )
         }
         return (service, captured.events)
+    }
+}
+
+// MARK: - Soak harness (opt-in: TEST_RUNNER_SCRIBERMAN_SOAK=1)
+
+/// Records how far behind capture each chunk reaches the service, then passes it on.
+private struct LagProbe: LiveTranscribing {
+    let service: any LiveTranscribing
+    let lag: Locked<Double>
+
+    func prepare(workspace: Workspace, config: LiveTranscriptionPipelineSettings) async {}
+    func start(workspace: Workspace, config: LiveTranscriptionPipelineSettings, resultContinuation: AsyncStream<TranscriptSegment>.Continuation) async throws {}
+    func process(_ chunk: LiveAudioChunk, anchor: HostNanoseconds?) async {
+        let behind = HostNanoseconds(machTicks: mach_absolute_time()).seconds(since: chunk.rawHostTime!)
+        lag.mutate { $0 = max($0, behind) }
+        await service.process(chunk, anchor: anchor)
+    }
+    func stop() async -> LiveSessionResult { await service.stop() }
+}
+
+/// The feed reads and hands over captured audio while the main thread is held.
+struct LiveAudioFeedTests {
+    @Test
+    func feedsEveryChunkWhileTheMainThreadIsBlocked() async throws {
+        let received = Locked(0)
+        let service = CountingLiveService(received: received)
+        let audio = AsyncStream<LiveAudioChunk>.makeStream(bufferingPolicy: .unbounded)
+        for _ in 0..<50 {
+            audio.continuation.yield(LiveAudioChunk(samples: [0], source: .mic, sampleRate: 48_000, hostTime: nil))
+        }
+        let mainHeld = DispatchSemaphore(value: 0)
+        let releaseMain = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            mainHeld.signal()
+            _ = releaseMain.wait(timeout: .now() + 2)
+        }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { mainHeld.wait(); continuation.resume() }
+        }
+
+        let feeding = Task.detached {
+            await NewSessionViewModel.feedLiveAudio(audio.stream, to: service, clock: LiveCaptureClock())
+        }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while received.value < 50, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let receivedWhileBlocked = received.value
+        releaseMain.signal()
+        audio.continuation.finish()
+        await feeding.value
+
+        #expect(receivedWhileBlocked == 50)
+    }
+}
+
+private struct CountingLiveService: LiveTranscribing {
+    let received: Locked<Int>
+    func prepare(workspace: Workspace, config: LiveTranscriptionPipelineSettings) async {}
+    func start(workspace: Workspace, config: LiveTranscriptionPipelineSettings, resultContinuation: AsyncStream<TranscriptSegment>.Continuation) async throws {}
+    func process(_ chunk: LiveAudioChunk, anchor: HostNanoseconds?) async { received.mutate { $0 += 1 } }
+    func stop() async -> LiveSessionResult { LiveSessionResult(segments: []) }
+}
+
+private final class Locked<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value { lock.withLock { stored } }
+    func mutate(_ change: (inout Value) -> Void) { lock.withLock { change(&stored) } }
+}
+
+/// Feeds an hour of real speech from the workspace recordings through the live service as fast as
+/// it takes it, and writes the time each audio minute took to `logs/live-soak.txt`.
+@Suite(.enabled(if: ProcessInfo.processInfo.environment["SCRIBERMAN_SOAK"] != nil))
+struct LiveTranscriptionSoak {
+    static let sampleRate: Double = 48_000
+    static let chunkFrames = Int(ProcessInfo.processInfo.environment["SCRIBERMAN_SOAK_CHUNK"] ?? "4800") ?? 4_800
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["SCRIBERMAN_SOAK_MODE"] == nil), .timeLimit(.minutes(60)))
+    func anHourOfSpeech() async throws {
+        let minutes = Int(ProcessInfo.processInfo.environment["SCRIBERMAN_SOAK_MINUTES"] ?? "60") ?? 60
+        let workspace = try await WorkspaceService(bookmarkStore: UserDefaultsBookmarkStore()).restoreWorkspaceIfPossible()
+        let logURL = workspace.rootURL.appendingPathComponent("logs/live-soak.txt")
+        var report = ""
+        func note(_ line: String) {
+            report += line + "\n"
+            try? report.write(to: logURL, atomically: true, encoding: .utf8)
+        }
+
+        let pool = try Self.speechPool(in: workspace.recordingsURL, seconds: 1_200)
+        note("pool \(pool.count / Int(Self.sampleRate)) s")
+
+        let container = try ModelContainer(for: SpeakerProfile.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let service = LiveTranscriptionService(speakerEmbeddingStore: SpeakerEmbeddingStore(modelContainer: container))
+        let results = AsyncStream<TranscriptSegment>.makeStream(bufferingPolicy: .unbounded)
+        let counted = Task {
+            var finals = 0
+            for await segment in results.stream where segment.isFinal { finals += 1 }
+            return finals
+        }
+        let started = ContinuousClock.now
+        try await service.start(workspace: workspace, config: .defaults, resultContinuation: results.continuation)
+        note("start \(ContinuousClock.now - started)")
+
+        let base = UInt64(1_000_000_000_000)
+        let chunksPerMinute = Int(Self.sampleRate) * 60 / Self.chunkFrames
+        let anchor = HostNanoseconds(nanoseconds: base)
+        var offset = 0
+        for minute in 0..<minutes {
+            let minuteStart = ContinuousClock.now
+            for _ in 0..<chunksPerMinute {
+                let ns = base + UInt64(Double(offset) / Self.sampleRate * 1e9)
+                let mic = Self.slice(pool, at: offset)
+                let app = Self.slice(pool, at: offset + pool.count / 2)
+                await service.process(LiveAudioChunk(samples: mic, source: .mic, sampleRate: Self.sampleRate, hostTime: HostNanoseconds(nanoseconds: ns)), anchor: anchor)
+                await service.process(LiveAudioChunk(samples: app, source: .app, sampleRate: Self.sampleRate, hostTime: HostNanoseconds(nanoseconds: ns)), anchor: anchor)
+                offset += Self.chunkFrames
+            }
+            note("minute \(minute + 1): \(ContinuousClock.now - minuteStart) for 60 s of mic+app audio")
+        }
+        let stopStart = ContinuousClock.now
+        let result = await service.stop()
+        note("stop \(ContinuousClock.now - stopStart), segments \(result.segments.count), finals streamed \(await counted.value)")
+        let transcript = result.segments
+            .sorted { $0.startTime < $1.startTime }
+            .map { "[\($0.audioSource.rawValue) \(String(format: "%.2f", $0.startTime))-\(String(format: "%.2f", $0.endTime))] \($0.text)" }
+            .joined(separator: "\n")
+        try? transcript.write(to: workspace.rootURL.appendingPathComponent("logs/live-soak-transcript.txt"), atomically: true, encoding: .utf8)
+        note("total \(ContinuousClock.now - started)")
+    }
+
+    /// Audio arrives at real-time pace, as capture delivers it, while the main thread is held for
+    /// `SCRIBERMAN_SOAK_LOAD_MS` of every 40 ms. The feed loop runs on the main actor as the app's
+    /// does (`SCRIBERMAN_SOAK_MODE=main`) or off it (`off`). Logs how far behind it falls.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["SCRIBERMAN_SOAK_MODE"] != nil), .timeLimit(.minutes(60)))
+    func realTimeFeedWithABusyMainThread() async throws {
+        let env = ProcessInfo.processInfo.environment
+        let mode = env["SCRIBERMAN_SOAK_MODE"] ?? "main"
+        let minutes = Double(env["SCRIBERMAN_SOAK_MINUTES"] ?? "3") ?? 3
+        let loadMs = Int(env["SCRIBERMAN_SOAK_LOAD_MS"] ?? "30") ?? 30
+        let workspace = try await WorkspaceService(bookmarkStore: UserDefaultsBookmarkStore()).restoreWorkspaceIfPossible()
+        let logURL = workspace.rootURL.appendingPathComponent("logs/live-soak-\(mode)-\(loadMs).txt")
+        let report = Locked("mode \(mode), main held \(loadMs) ms of every 40 ms, chunk \(Self.chunkFrames) frames\n")
+        let note: @Sendable (String) -> Void = { line in
+            report.mutate { $0 += line + "\n" }
+            try? report.value.write(to: logURL, atomically: true, encoding: .utf8)
+        }
+
+        let pool = try Self.speechPool(in: workspace.recordingsURL, seconds: 600)
+        let container = try ModelContainer(for: SpeakerProfile.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let service = LiveTranscriptionService(speakerEmbeddingStore: SpeakerEmbeddingStore(modelContainer: container))
+        let results = AsyncStream<TranscriptSegment>.makeStream(bufferingPolicy: .unbounded)
+        let drainResults = Task { for await _ in results.stream {} }
+        try await service.start(workspace: workspace, config: .defaults, resultContinuation: results.continuation)
+        let audio = AsyncStream<LiveAudioChunk>.makeStream(bufferingPolicy: .unbounded)
+
+        // Main-thread load.
+        let load = DispatchSource.makeTimerSource(queue: .main)
+        load.schedule(deadline: .now(), repeating: .milliseconds(40))
+        load.setEventHandler { if loadMs > 0 { usleep(useconds_t(loadMs * 1_000)) } }
+        load.resume()
+
+        let lag = Locked(0.0)
+        let probe = LagProbe(service: service, lag: lag)
+        let consumer: Task<Void, Never>
+        switch mode {
+        case "main":
+            // The feed loop as it was: on the main actor.
+            consumer = Task { @MainActor in
+                for await chunk in audio.stream { await probe.process(chunk, anchor: nil) }
+            }
+        default:
+            // The app's feed, started from the main actor as the app starts it.
+            consumer = Task { @MainActor in
+                await NewSessionViewModel.feedLiveAudio(audio.stream, to: probe, clock: LiveCaptureClock())
+            }
+        }
+
+        // Producer: both sources, one chunk each per chunk duration, on the real clock.
+        let chunkSeconds = Double(Self.chunkFrames) / Self.sampleRate
+        let total = Int(minutes * 60 / chunkSeconds)
+        let begin = ContinuousClock.now
+        var offset = 0
+        for index in 0..<total {
+            try await Task.sleep(until: begin + .seconds(Double(index) * chunkSeconds), clock: .continuous)
+            let host = HostNanoseconds(machTicks: mach_absolute_time())
+            audio.continuation.yield(LiveAudioChunk(samples: Self.slice(pool, at: offset), source: .mic, sampleRate: Self.sampleRate, hostTime: host))
+            audio.continuation.yield(LiveAudioChunk(samples: Self.slice(pool, at: offset + pool.count / 2), source: .app, sampleRate: Self.sampleRate, hostTime: host))
+            offset += Self.chunkFrames
+            if index > 0, index % Int(10 / chunkSeconds) == 0 {
+                note("t=\(Int(Double(index) * chunkSeconds)) s: max behind \(String(format: "%.1f", lag.value)) s")
+                lag.mutate { $0 = 0 }
+            }
+        }
+        audio.continuation.finish()
+        let produced = ContinuousClock.now
+        await consumer.value
+        note("audio ended; backlog drained in \(ContinuousClock.now - produced)")
+        let stopStart = ContinuousClock.now
+        _ = await service.stop()
+        note("service stop \(ContinuousClock.now - stopStart)")
+        load.cancel()
+        drainResults.cancel()
+    }
+
+    static func slice(_ pool: [Float], at offset: Int) -> [Float] {
+        let start = offset % pool.count
+        let end = start + chunkFrames
+        if end <= pool.count { return Array(pool[start..<end]) }
+        return Array(pool[start...]) + Array(pool[0..<(end - pool.count)])
+    }
+
+    /// Mono 48 kHz audio from the longest recordings, up to `seconds`.
+    static func speechPool(in recordings: URL, seconds: Double) throws -> [Float] {
+        let files = try FileManager.default.contentsOfDirectory(at: recordings, includingPropertiesForKeys: nil)
+            .map { $0.appendingPathComponent("recording.m4a") }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+        let ranked = files.compactMap { url -> (URL, Double)? in
+            guard let file = try? AVAudioFile(forReading: url) else { return nil }
+            return (url, Double(file.length) / file.fileFormat.sampleRate)
+        }.sorted { $0.1 > $1.1 }
+        let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
+        var pool: [Float] = []
+        let limit = Int(seconds * sampleRate)
+        for (url, _) in ranked where pool.count < limit {
+            let file = try AVAudioFile(forReading: url)
+            let source = file.processingFormat
+            guard let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(file.length)) else { continue }
+            try file.read(into: input)
+            let converter = AVAudioConverter(from: source, to: target)!
+            let capacity = AVAudioFrameCount(Double(input.frameLength) * sampleRate / source.sampleRate) + 4_096
+            let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity)!
+            var fed = false
+            var error: NSError?
+            converter.convert(to: output, error: &error) { _, status in
+                if fed { status.pointee = .endOfStream; return nil }
+                fed = true
+                status.pointee = .haveData
+                return input
+            }
+            if let error { throw error }
+            pool += UnsafeBufferPointer(start: output.floatChannelData![0], count: Int(output.frameLength))
+        }
+        return Array(pool.prefix(limit))
     }
 }
