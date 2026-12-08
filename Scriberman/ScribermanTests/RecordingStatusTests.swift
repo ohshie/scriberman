@@ -302,26 +302,18 @@ struct RecordingStatusTests {
     @Test(.tags(.sourceLint))
     func testTheListAndTheDetailToolbarShareOneAssignmentMenu() throws {
         let jobs = try jobsViewSource()
-        let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let detail = try String(
-            contentsOf: testsDirectory.appendingPathComponent("../UI/TranscriptDetailView.swift"),
-            encoding: .utf8
-        )
+        let toolbar = try sessionToolbarSource()
         #expect(jobs.contains("TagAssignmentMenuContent(session: session)"))
-        #expect(detail.contains("TagAssignmentMenuContent(session: recording)"))
+        #expect(toolbar.contains("TagAssignmentMenuContent(session: recording)"))
     }
 
     /// Tags are a session action, so the detail toolbar carries the control in its own group.
     @Test(.tags(.sourceLint))
     func testTheDetailToolbarCarriesATagsControl() throws {
-        let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let detail = try String(
-            contentsOf: testsDirectory.appendingPathComponent("../UI/TranscriptDetailView.swift"),
-            encoding: .utf8
-        )
-        #expect(detail.contains("Label(\"Tags\", systemImage: \"tag\")"))
+        let toolbar = try sessionToolbarSource()
+        #expect(toolbar.contains("Label(\"Tags\", systemImage: \"tag\")"))
         // Only recordings carry tags; an imported session shows no control.
-        #expect(detail.contains("if let recording = session as? RecordingSession"))
+        #expect(toolbar.contains("if visibility.showsRecordingItems {"))
     }
 
     /// The search field and the filter control must survive a filter or query that matches
@@ -479,11 +471,7 @@ struct RecordingStatusTests {
     /// Reprocess is reached through the Session menu instead.
     @Test(.tags(.sourceLint))
     func testTheDetailToolbarKeepsOnlyTheGroupedActions() throws {
-        let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let detail = try String(
-            contentsOf: testsDirectory.appendingPathComponent("../UI/TranscriptDetailView.swift"),
-            encoding: .utf8
-        )
+        let detail = try sessionToolbarSource()
         #expect(detail.components(separatedBy: "ToolbarSpacer(.fixed, placement: .primaryAction)").count - 1 == 4)
         #expect(detail.contains("Label(\"Export\", systemImage: \"square.and.arrow.up\")"))
         #expect(!detail.contains("Label(\"Reprocess\""))
@@ -863,14 +851,15 @@ struct RecordingSessionTests {
     @Test(.tags(.sourceLint))
     func testTranscriptDetailViewIncludesAITransformationUIElements() throws {
         let source = try transcriptDetailSource()
+        let toolbar = try sessionToolbarSource()
 
-        #expect(source.contains("Label(\"Transform\", systemImage: \"sparkles\")"))
+        #expect(toolbar.contains("Label(\"Transform\", systemImage: \"sparkles\")"))
         #expect(source.contains("await viewModel.runTransformation()"))
         #expect(source.contains("AITransformationPreviewCard("))
         #expect(source.contains("SkeletonView()"))
-        #expect(source.contains("Button(\"Open AI Settings\")"))
-        #expect(source.contains("appState.requestedSettingsTab = .ai"))
-        #expect(source.contains("shouldWarnAboutTranscriptLength"))
+        #expect(toolbar.contains("Button(\"Open AI Settings\")"))
+        #expect(toolbar.contains("appState.requestedSettingsTab = .ai"))
+        #expect(toolbar.contains("shouldWarnAboutTranscriptLength"))
         #expect(source.contains("copyToPasteboard(latestTransformation.resultText)"))
         #expect(source.contains("latestTransformation.resultText"))
         #expect(!source.contains("Picker(\"Prompt\""))
@@ -922,10 +911,18 @@ struct RecordingSessionTests {
     private func transcriptDetailSource() throws -> String {
         try sourceForFile(named: "TranscriptDetailView.swift")
     }
-
     private func sourceForFile(named fileName: String) throws -> String {
         let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let fileURL = testsDirectory.appendingPathComponent("../UI/\(fileName)")
         return try String(contentsOf: fileURL, encoding: .utf8)
     }
+}
+
+/// The window's session toolbar: AppShellView's `sessionToolbar(for:)`, up to the next function.
+private func sessionToolbarSource() throws -> String {
+    let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    let shell = try String(contentsOf: testsDirectory.appendingPathComponent("../UI/AppShellView.swift"), encoding: .utf8)
+    let start = try #require(shell.range(of: "private func sessionToolbar(for"))
+    let end = try #require(shell.range(of: "private func sessionToolbarKind(for", range: start.upperBound..<shell.endIndex))
+    return String(shell[start.lowerBound..<end.lowerBound])
 }

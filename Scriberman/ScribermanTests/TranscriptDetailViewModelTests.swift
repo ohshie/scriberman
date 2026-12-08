@@ -1696,3 +1696,31 @@ private final class LinkedSpeakersFixture {
         return result
     }
 }
+
+/// Which session toolbar items each kind of session shows.
+@Suite
+struct SessionToolbarVisibilityTests {
+    @Test
+    func aRecordingShowsEverythingButRestoreOriginal() {
+        let visibility = SessionToolbarVisibility(kind: .recording(isSpliced: false))
+        #expect(visibility == SessionToolbarVisibility(showsSessionItems: true, showsRecordingItems: true, showsRestoreOriginal: false))
+    }
+
+    @Test
+    func aSplicedRecordingShowsRestoreOriginal() {
+        let visibility = SessionToolbarVisibility(kind: .recording(isSpliced: true))
+        #expect(visibility == SessionToolbarVisibility(showsSessionItems: true, showsRecordingItems: true, showsRestoreOriginal: true))
+    }
+
+    @Test
+    func anImportedSessionHidesTheRecordingItems() {
+        let visibility = SessionToolbarVisibility(kind: .imported)
+        #expect(visibility == SessionToolbarVisibility(showsSessionItems: true, showsRecordingItems: false, showsRestoreOriginal: false))
+    }
+
+    @Test
+    func noTranscriptViewHidesEverything() {
+        let visibility = SessionToolbarVisibility(kind: .none)
+        #expect(visibility == SessionToolbarVisibility(showsSessionItems: false, showsRecordingItems: false, showsRestoreOriginal: false))
+    }
+}

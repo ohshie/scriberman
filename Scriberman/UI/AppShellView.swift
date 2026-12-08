@@ -46,6 +46,8 @@ struct AppShellView: View {
     @State private var removalObservation: SessionDeletionCoordinator.RemovalObservation?
     /// A Session menu command waiting for the session's detail view to carry it out.
     @State private var detailCommandRequest: DetailCommandRequest?
+    @State private var toolbarLink = SessionToolbarLink()
+    @Environment(\.openSettings) private var openSettings
     /// This window's Pending deletions view: the held sessions and whether the view is open.
     @State private var pendingDeletions: PendingDeletionsViewModel
 
@@ -87,6 +89,9 @@ struct AppShellView: View {
             if let selectedSession {
                 NavigationStack(path: $detailNavigation.path) {
                     detailView(for: selectedSession)
+                        .toolbar {
+                            sessionToolbar(for: selectedSession)
+                        }
                         .navigationDestination(for: DetailNavigation.Destination.self) { destination in
                             transformationView(for: destination)
                         }
@@ -256,6 +261,7 @@ struct AppShellView: View {
 
             selectedTransformationID = nil
             detailCommandRequest = nil
+            toolbarLink.isSpeakerListShown = false
             isRawMarkdownShown = false
             detailNavigation.selectionChanged(to: newValue?.id.stringValue)
         }
@@ -411,10 +417,6 @@ struct AppShellView: View {
             onCopy: {
                 copyTranscript(for: session)
             },
-            onExport: {
-                exportTranscript(for: session)
-            },
-            onDelete: commandAvailability.isEnabled(.delete) ? { requestDeletion() } : nil,
             onRestoreOriginal: commandAvailability.isEnabled(.restoreOriginal) ? onRestoreOriginal : nil,
             onOpenTransformation: { transformationID in
                 guard !isApplyingSessionEdit else { return }
@@ -424,7 +426,7 @@ struct AppShellView: View {
             onTitleNotSaved: { storeFailureAlert = .titleNotSaved },
             commandRequest: $detailCommandRequest,
             spliceEditor: spliceEditor,
-            onToggleSplice: commandAvailability.isEnabled(.splice) ? { toggleSpliceEditor() } : nil
+            toolbarLink: toolbarLink
         )
         .id(session.id)
     }
@@ -681,6 +683,169 @@ struct AppShellView: View {
                 .help("New Session")
                 .disabled(isApplyingSessionEdit)
             }
+        }
+    }
+
+    /// The shown session's actions, grouped by what each acts on, apart from New Session. Reprocess
+    /// and Restore Original are in the Session menu as well.
+    ///
+    /// Declared once for the window: the detail view is rebuilt for each session, and a toolbar
+    /// declared there was torn down and rebuilt with it. Items that do not apply are left out, so
+    /// the toolbar changes only between kinds of session. Hiding them with `hidden(_:)` instead made
+    /// each later switch slower than the last.
+    @ToolbarContentBuilder
+    private func sessionToolbar(for item: JobsViewModel.SessionListItem) -> some ToolbarContent {
+        let visibility = SessionToolbarVisibility(kind: sessionToolbarKind(for: item))
+        let detail = toolbarLink.detail
+        let hasTranscript = detail?.shownTranscript != nil
+        let recording: RecordingSession? = if case .recording(let session) = item { session } else { nil }
+
+        if visibility.showsSessionItems {
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    if let session = selectedTranscribableSession { copyTranscript(for: session) }
+                } label: {
+                    Label("Copy", systemImage: "doc.on.doc")
+                }
+                .help("Copy")
+                .disabled(!hasTranscript)
+
+                Button {
+                    if let session = selectedTranscribableSession { exportTranscript(for: session) }
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                }
+                .help("Export")
+                .disabled(!hasTranscript)
+
+                Button {
+                    transcriptFindRequest += 1
+                } label: {
+                    Label("Find", systemImage: "magnifyingglass")
+                }
+                .help("Find")
+                .disabled(!hasTranscript)
+
+                Button {
+                    detail?.loadProfiles()
+                    toolbarLink.isSpeakerListShown.toggle()
+                } label: {
+                    Label("Speakers", systemImage: "person.2")
+                }
+                .help("Speakers")
+                .accessibilityLabel("Speakers")
+                .disabled(!hasTranscript || spliceEditor != nil || isRestoringOriginal)
+                .popover(isPresented: $toolbarLink.isSpeakerListShown, arrowEdge: .bottom) {
+                    if let detail, let transcript = detail.shownTranscript {
+                        SessionSpeakerListView(
+                            transcript: transcript,
+                            profiles: detail.profiles,
+                            onRename: { id, name in detail.renameSpeaker(id: id, to: name, undoManager: undoManager) },
+                            onMerge: { id, targetID in detail.mergeSpeaker(id, into: targetID, undoManager: undoManager) },
+                            onReset: { id in detail.resetSpeaker(id, undoManager: undoManager) }
+                        )
+                    }
+                }
+            }
+
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    if let detail {
+                        if detail.prompts.isEmpty {
+                            Button("Open AI Settings") {
+                                appState.requestedSettingsTab = .ai
+                                openSettings()
+                            }
+                        } else {
+                            if detail.shouldWarnAboutTranscriptLength {
+                                Section {
+                                    Label("Long transcript — the model may hit context limits", systemImage: "exclamationmark.triangle")
+                                }
+                            }
+                            ForEach(detail.prompts) { prompt in
+                                Button(prompt.name) {
+                                    detail.selectedPromptID = prompt.id
+                                    Task {
+                                        await detail.runTransformation()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Transform", systemImage: "sparkles")
+                }
+                .help("Transform")
+                .disabled(
+                    detail == nil || isRestoringOriginal || detail?.isAIEnabled == false
+                        || detail?.isRunningTransformation == true || detail?.finalTranscriptText.isEmpty != false
+                )
+            }
+
+            if visibility.showsRecordingItems {
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+
+                if visibility.showsRestoreOriginal {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            requestFromDetail(.restoreOriginal)
+                        } label: {
+                            Label("Restore Original", systemImage: "arrow.uturn.backward")
+                        }
+                        .help("Restore Original")
+                        .accessibilityLabel("Restore original")
+                        .disabled(!commandAvailability.isEnabled(.restoreOriginal) || isRestoringOriginal)
+                    }
+                }
+
+                ToolbarItem(placement: .primaryAction) {
+                    Toggle(isOn: Binding(get: { spliceEditor != nil }, set: { _ in toggleSpliceEditor() })) {
+                        Label("Splice", systemImage: "scissors")
+                    }
+                    .toggleStyle(.button)
+                    .help("Splice into parts")
+                    .accessibilityLabel("Splice")
+                    .disabled(!commandAvailability.isEnabled(.splice) || spliceEditor?.isApplying == true)
+                }
+
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        if let recording {
+                            TagAssignmentMenuContent(session: recording)
+                        }
+                    } label: {
+                        Label("Tags", systemImage: "tag")
+                    }
+                    .help("Tags")
+                }
+            }
+
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    requestDeletion()
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+                .help("Delete")
+                .disabled(!commandAvailability.isEnabled(.delete))
+            }
+        }
+    }
+
+    private func sessionToolbarKind(for item: JobsViewModel.SessionListItem) -> SessionToolbarVisibility.Kind {
+        switch item {
+        case .pending:
+            return .none
+        case .recording(let session):
+            return session.status == .recording ? .none : .recording(isSpliced: session.spliceGroupID != nil)
+        case .imported:
+            return .imported
         }
     }
 
