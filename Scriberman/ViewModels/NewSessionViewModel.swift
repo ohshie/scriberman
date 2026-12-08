@@ -709,12 +709,7 @@ final class NewSessionViewModel: RecordingParticipant {
         session.audioConsumer = Task { [weak self] in
             do {
                 try await service.start(workspace: workspace, config: config, resultContinuation: results.continuation)
-                var queueMonitor = LiveAudioQueueMonitor()
-                for await chunk in audio.stream {
-                    queueMonitor.observe(chunk)
-                    await service.process(chunk, anchor: clock.anchor)
-                }
-                queueMonitor.finish()
+                await Self.feedLiveAudio(audio.stream, to: service, clock: clock)
             } catch LiveTranscriptionError.initializationFailed {
                 audio.continuation.finish()
                 results.continuation.finish()
@@ -734,6 +729,24 @@ final class NewSessionViewModel: RecordingParticipant {
                 self.persistLiveTranscriptSegment(segment, context: context)
             }
         }
+    }
+
+    /// Hands every captured chunk to the live service, off the main actor. Capture sends a chunk
+    /// about every 10 ms per source. On the main actor each one waited for a turn of the main
+    /// thread; a busy main thread gave fewer turns than that, the queue grew for as long as the
+    /// recording ran, and stop waited for all of it to be transcribed.
+    @concurrent
+    nonisolated static func feedLiveAudio(
+        _ stream: AsyncStream<LiveAudioChunk>,
+        to service: any LiveTranscribing,
+        clock: LiveCaptureClock
+    ) async {
+        var queueMonitor = LiveAudioQueueMonitor()
+        for await chunk in stream {
+            queueMonitor.observe(chunk)
+            await service.process(chunk, anchor: clock.anchor)
+        }
+        queueMonitor.finish()
     }
 
     private func persistLiveTranscriptSegment(_ segment: TranscriptSegment, context: ModelContext) {
