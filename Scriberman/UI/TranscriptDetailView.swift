@@ -51,6 +51,8 @@ struct TranscriptDetailView: View {
     @FocusState private var titleFocused: Bool
     @State private var isTitleHovering = false
     @State private var scrollTargetID: UUID?
+    /// The passage at the player's time, kept by `ActivePassageFollower`.
+    @State private var activeBlockID: UUID?
     /// The block whose speaker is being renamed inline.
     @State private var renamingBlockID: UUID?
     @State private var isSpeakerListShown = false
@@ -119,11 +121,14 @@ struct TranscriptDetailView: View {
                 titleFocused = false
             }
         }
-        .onChange(of: activeBlock?.id) {
+        .background {
+            ActivePassageFollower(player: audioPlayerViewModel, blocks: blocks, activeBlockID: $activeBlockID)
+        }
+        .onChange(of: activeBlockID) {
             guard autoScrollEnabled else {
                 return
             }
-            scrollTargetID = activeBlock?.id
+            scrollTargetID = activeBlockID
         }
         // Keyed on the seed, so opening the same match again re-applies it: selecting a result
         // whose session is already open changes no binding the view could otherwise notice.
@@ -385,7 +390,7 @@ struct TranscriptDetailView: View {
                 ForEach(blocks) { block in
                     TranscriptBlockView(
                         block: block,
-                        isActive: activeBlock?.id == block.id,
+                        isActive: activeBlockID == block.id,
                         searchRanges: searchState.ranges(in: block),
                         activeSearchRange: searchState.activeRange(in: block),
                         onTap: {
@@ -440,10 +445,6 @@ struct TranscriptDetailView: View {
 
     private var isSearchVisible: Bool {
         viewModel.isSearchVisible
-    }
-
-    private var activeBlock: TranscriptBlock? {
-        viewModel.activeBlock(at: audioPlayerViewModel.currentTime)
     }
 
     private func speakerEditing(for block: TranscriptBlock) -> TranscriptBlockView.SpeakerEditing {
@@ -572,5 +573,24 @@ struct TranscriptDetailView: View {
             editingTitle = session.title
             onTitleNotSaved()
         }
+    }
+}
+
+/// Reports the passage at the player's time through `activeBlockID`, changing it only when the
+/// passage changes. The player's time moves every 50 ms. Only this view's body reads it, so the
+/// view that shows the transcript updates when the playing passage changes, not on every tick.
+struct ActivePassageFollower: View {
+    let player: AudioPlayerViewModel
+    let blocks: [TranscriptBlock]
+    @Binding var activeBlockID: UUID?
+
+    var body: some View {
+        let id = TranscriptDetailViewModel.activeBlock(for: blocks, currentTime: player.currentTime)?.id
+        Color.clear
+            .onChange(of: id, initial: true) { _, newID in
+                if activeBlockID != newID {
+                    activeBlockID = newID
+                }
+            }
     }
 }
