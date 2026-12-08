@@ -108,11 +108,12 @@ struct AppShellSidebarRegressionTests {
             "The one TranscriptDetailView call site, used for recordings and imports, should wire Copy to copyTranscript(for: session)."
         )
 
-        let detailView = try transcriptDetailViewSource()
         #expect(
-            detailView.contains("Button {\n                    onCopy()\n                } label: {\n                    Label(\"Copy\", systemImage: \"doc.on.doc\")"),
-            "The detail toolbar Copy button should call the parent's copy action."
+            appShell.contains("Button {\n                    if let session = selectedTranscribableSession { copyTranscript(for: session) }\n                } label: {\n                    Label(\"Copy\", systemImage: \"doc.on.doc\")"),
+            "The session toolbar's Copy button should use the shared copy helper."
         )
+
+        let detailView = try transcriptDetailViewSource()
         #expect(
             !detailView.contains("setString(viewModel.finalTranscriptText"),
             "TranscriptDetailView should not copy the unattributed transcript text."
