@@ -1,5 +1,7 @@
+import AppKit
 import AVFoundation
 import Foundation
+import SwiftUI
 import Testing
 @testable import Scriberman
 
@@ -151,5 +153,96 @@ struct AudioPlayerViewModelTests {
         let file = try AVAudioFile(forWriting: url, settings: format.settings)
         try file.write(from: buffer)
         return url
+    }
+}
+
+/// The transcript shows which passage is playing. The player's time moves every 50 ms, while the
+/// playing passage changes every few seconds, so a view that shows the passage must not depend on
+/// the time itself.
+@MainActor
+@Suite
+struct ActivePassageFollowerTests {
+    private final class BodyCount {
+        var value = 0
+    }
+
+    private struct Host: View {
+        let player: AudioPlayerViewModel
+        let blocks: [TranscriptBlock]
+        let bodies: BodyCount
+        @State private var activeBlockID: UUID?
+
+        var body: some View {
+            let _ = bodies.value += 1
+            Text(activeBlockID?.uuidString ?? "none")
+                .frame(width: 300, height: 40)
+                .background {
+                    ActivePassageFollower(player: player, blocks: blocks, activeBlockID: $activeBlockID)
+                }
+        }
+    }
+
+    @Test
+    func theViewShowingThePassageUpdatesOnlyWhenThePassageChanges() async throws {
+        let speaker = TranscriptSpeaker(id: "S1", label: "Speaker 1", colorHex: "#111111")
+        let first = TranscriptBlock(speaker: speaker, audioSource: .mic, startTime: 0, endTime: 5, text: "One")
+        let second = TranscriptBlock(speaker: speaker, audioSource: .mic, startTime: 5, endTime: 10, text: "Two")
+        let player = AudioPlayerViewModel()
+        let bodies = BodyCount()
+        let host = NSHostingView(rootView: Host(player: player, blocks: [first, second], bodies: bodies))
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: 300, height: 40)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        window.setFrameOrigin(NSPoint(x: -2000, y: -2000))
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func settle() async throws {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(30))
+            host.layoutSubtreeIfNeeded()
+        }
+
+        player.currentTime = 0.1
+        try await settle()
+        let afterFirstPassage = bodies.value
+
+        for step in 2...40 {
+            player.currentTime = Double(step) * 0.1
+            try await settle()
+        }
+        #expect(bodies.value == afterFirstPassage)
+
+        player.currentTime = 6
+        try await settle()
+        #expect(bodies.value == afterFirstPassage + 1)
+    }
+
+    @Test
+    func reportsThePassageAtThePlayersTime() async throws {
+        let speaker = TranscriptSpeaker(id: "S1", label: "Speaker 1", colorHex: "#111111")
+        let first = TranscriptBlock(speaker: speaker, audioSource: .mic, startTime: 0, endTime: 5, text: "One")
+        let second = TranscriptBlock(speaker: speaker, audioSource: .mic, startTime: 5, endTime: 10, text: "Two")
+        let player = AudioPlayerViewModel()
+        var reported: [UUID?] = []
+        let binding = Binding<UUID?>(get: { reported.last ?? nil }, set: { reported.append($0) })
+        let host = NSHostingView(rootView: ActivePassageFollower(player: player, blocks: [first, second], activeBlockID: binding))
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: 10, height: 10)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        window.setFrameOrigin(NSPoint(x: -2000, y: -2000))
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+
+        for time in [1.0, 2.0, 6.0, 12.0] {
+            player.currentTime = time
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(30))
+            host.layoutSubtreeIfNeeded()
+        }
+
+        #expect(reported == [first.id, second.id, nil])
     }
 }

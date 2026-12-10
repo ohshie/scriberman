@@ -26,9 +26,6 @@ struct TranscriptDetailView: View {
     /// Shows the transcript as its Markdown text instead of passages.
     let isRawMarkdownShown: Bool
     let onCopy: () -> Void
-    let onExport: () -> Void
-    /// Asks the window to confirm and delete the session; `nil` while it cannot be deleted.
-    let onDelete: (() -> Void)?
     /// Restores a splice group; nil while restoration is unavailable.
     let onRestoreOriginal: (() async throws -> Void)?
     let onOpenTransformation: ((UUID) -> Void)?
@@ -37,12 +34,11 @@ struct TranscriptDetailView: View {
     /// A Session menu command for this view to carry out; cleared once handled.
     @Binding var commandRequest: DetailCommandRequest?
     let spliceEditor: SpliceEditorViewModel?
-    let onToggleSplice: (() -> Void)?
+    /// The window's session toolbar, which acts on this view's model while it is shown.
+    let toolbarLink: SessionToolbarLink
 
     @Environment(\.modelContext) private var modelContext
     @Environment(\.undoManager) private var undoManager
-    @Environment(\.openSettings) private var openSettings
-    @Environment(AppState.self) private var appState
     @State private var showingRestoreConfirmation = false
     @State private var isRestoringOriginal = false
     @State private var restoreError: Error?
@@ -50,10 +46,12 @@ struct TranscriptDetailView: View {
     @State private var viewModel: TranscriptDetailViewModel
     @FocusState private var titleFocused: Bool
     @State private var isTitleHovering = false
+    @State private var isShowingCaveats = false
     @State private var scrollTargetID: UUID?
+    /// The passage at the player's time, kept by `ActivePassageFollower`.
+    @State private var activeBlockID: UUID?
     /// The block whose speaker is being renamed inline.
     @State private var renamingBlockID: UUID?
-    @State private var isSpeakerListShown = false
 
     init(
         session: any TranscribableSession,
@@ -67,14 +65,12 @@ struct TranscriptDetailView: View {
         findRequest: Int = 0,
         isRawMarkdownShown: Bool = false,
         onCopy: @escaping () -> Void,
-        onExport: @escaping () -> Void,
-        onDelete: (() -> Void)? = nil,
         onRestoreOriginal: (() async throws -> Void)? = nil,
         onOpenTransformation: ((UUID) -> Void)?,
         onTitleNotSaved: @escaping () -> Void,
         commandRequest: Binding<DetailCommandRequest?> = .constant(nil),
         spliceEditor: SpliceEditorViewModel? = nil,
-        onToggleSplice: (() -> Void)? = nil
+        toolbarLink: SessionToolbarLink
     ) {
         self.session = session
         self.audioPlayerViewModel = audioPlayerViewModel
@@ -84,14 +80,12 @@ struct TranscriptDetailView: View {
         self.findRequest = findRequest
         self.isRawMarkdownShown = isRawMarkdownShown
         self.onCopy = onCopy
-        self.onExport = onExport
-        self.onDelete = onDelete
         self.onRestoreOriginal = onRestoreOriginal
         self.onOpenTransformation = onOpenTransformation
         self.onTitleNotSaved = onTitleNotSaved
         _commandRequest = commandRequest
         self.spliceEditor = spliceEditor
-        self.onToggleSplice = onToggleSplice
+        self.toolbarLink = toolbarLink
         _editingTitle = State(initialValue: session.title)
         _viewModel = State(initialValue: TranscriptDetailViewModel(
             session: session,
@@ -119,11 +113,14 @@ struct TranscriptDetailView: View {
                 titleFocused = false
             }
         }
-        .onChange(of: activeBlock?.id) {
+        .background {
+            ActivePassageFollower(player: audioPlayerViewModel, blocks: blocks, activeBlockID: $activeBlockID)
+        }
+        .onChange(of: activeBlockID) {
             guard autoScrollEnabled else {
                 return
             }
-            scrollTargetID = activeBlock?.id
+            scrollTargetID = activeBlockID
         }
         // Keyed on the seed, so opening the same match again re-applies it: selecting a result
         // whose session is already open changes no binding the view could otherwise notice.
@@ -185,94 +182,6 @@ struct TranscriptDetailView: View {
         // A permanent frosted band under the toolbar, as in Photos. With the automatic style the
         // band appeared only under the pointer, so scrolled text showed through the toolbar.
         .scrollEdgeEffectStyle(.hard, for: .top)
-        // Grouped by what each acts on, apart from the window's New Session. Reprocess and Restore
-        // Original are in the Session menu.
-        .toolbar {
-            ToolbarSpacer(.fixed, placement: .primaryAction)
-
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    onCopy()
-                } label: {
-                    Label("Copy", systemImage: "doc.on.doc")
-                }
-                .help("Copy")
-                .disabled(!hasTranscript)
-
-                Button {
-                    onExport()
-                } label: {
-                    Label("Export", systemImage: "square.and.arrow.up")
-                }
-                .help("Export")
-                .disabled(!hasTranscript)
-
-                Button {
-                    presentSearch()
-                } label: {
-                    Label("Find", systemImage: "magnifyingglass")
-                }
-                .help("Find")
-                .disabled(!hasTranscript)
-
-                speakersButton
-            }
-
-            ToolbarSpacer(.fixed, placement: .primaryAction)
-
-            ToolbarItem(placement: .primaryAction) {
-                transformMenu
-            }
-
-            // Only recordings carry tags.
-            if let recording = session as? RecordingSession {
-                ToolbarSpacer(.fixed, placement: .primaryAction)
-
-                if recording.spliceGroupID != nil {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            showingRestoreConfirmation = true
-                        } label: {
-                            Label("Restore Original", systemImage: "arrow.uturn.backward")
-                        }
-                        .help("Restore Original")
-                        .accessibilityLabel("Restore original")
-                        .disabled(onRestoreOriginal == nil || isRestoringOriginal)
-                    }
-                }
-
-                ToolbarItem(placement: .primaryAction) {
-                    Toggle(isOn: Binding(get: { spliceEditor != nil }, set: { _ in onToggleSplice?() })) {
-                        Label("Splice", systemImage: "scissors")
-                    }
-                    .toggleStyle(.button)
-                    .help("Splice into parts")
-                    .accessibilityLabel("Splice")
-                    .disabled(onToggleSplice == nil || spliceEditor?.isApplying == true)
-                }
-
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        TagAssignmentMenuContent(session: recording)
-                    } label: {
-                        Label("Tags", systemImage: "tag")
-                    }
-                    .help("Tags")
-                }
-            }
-
-            ToolbarSpacer(.fixed, placement: .primaryAction)
-
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    onDelete?()
-                } label: {
-                    Label("Delete", systemImage: "trash")
-                }
-                .help("Delete")
-                .disabled(onDelete == nil)
-            }
-        }
         .restoreOriginalConfirmation(isPresented: $showingRestoreConfirmation) {
             restoreOriginal()
         }
@@ -287,6 +196,15 @@ struct TranscriptDetailView: View {
             viewModel.loadPrompts()
             viewModel.refreshSelectedTransformation()
         }
+        .onAppear {
+            toolbarLink.detail = viewModel
+        }
+        .onDisappear {
+            // The next session's view can appear before this one goes.
+            if toolbarLink.detail === viewModel {
+                toolbarLink.detail = nil
+            }
+        }
         .onChange(of: commandRequest, initial: true) { _, request in
             guard let request else { return }
             commandRequest = nil
@@ -294,7 +212,7 @@ struct TranscriptDetailView: View {
         }
         .onChange(of: spliceEditor != nil) {
             renamingBlockID = nil
-            isSpeakerListShown = false
+            toolbarLink.isSpeakerListShown = false
         }
     }
 
@@ -322,11 +240,48 @@ struct TranscriptDetailView: View {
                     }
                 }
 
-            Text(headerFactsLine)
-                .font(.headline)
-                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Text(headerFactsLine)
+                    .foregroundStyle(.secondary)
+                // A reminder of the row's capture caveats, which fade from the list after a day.
+                // Shown at any age; clicking it lists them in full.
+                if let caveatReminder {
+                    Button {
+                        isShowingCaveats = true
+                    } label: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.plain)
+                    .help(caveatReminder)
+                    .accessibilityLabel(caveatReminder)
+                    .popover(isPresented: $isShowingCaveats, arrowEdge: .bottom) {
+                        caveatPopover
+                    }
+                }
+            }
+            .font(.headline)
 
         }
+    }
+
+    /// The capture caveats of a recording, one per line, or `nil` for an imported session or a
+    /// recording without any.
+    private var caveatReminder: String? {
+        guard let recording = session as? RecordingSession else { return nil }
+        return SessionCaveat.reminderText(for: recording.caveats)
+    }
+
+    private var caveatPopover: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(((session as? RecordingSession)?.caveatPopoverLines ?? []).enumerated()), id: \.offset) { _, line in
+                Label(line, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: 360, alignment: .leading)
+        .padding()
     }
 
     private var headerFactsLine: String {
@@ -335,35 +290,6 @@ struct TranscriptDetailView: View {
             facts.append("\(viewModel.wordCount) words")
         }
         return facts.joined(separator: " · ")
-    }
-
-    private var transformMenu: some View {
-        Menu {
-            if viewModel.prompts.isEmpty {
-                Button("Open AI Settings") {
-                    appState.requestedSettingsTab = .ai
-                    openSettings()
-                }
-            } else {
-                if viewModel.shouldWarnAboutTranscriptLength {
-                    Section {
-                        Label("Long transcript — the model may hit context limits", systemImage: "exclamationmark.triangle")
-                    }
-                }
-                ForEach(viewModel.prompts) { prompt in
-                    Button(prompt.name) {
-                        viewModel.selectedPromptID = prompt.id
-                        Task {
-                            await viewModel.runTransformation()
-                        }
-                    }
-                }
-            }
-        } label: {
-            Label("Transform", systemImage: "sparkles")
-        }
-        .help("Transform")
-        .disabled(isRestoringOriginal || viewModel.isAIEnabled == false || viewModel.isRunningTransformation || viewModel.finalTranscriptText.isEmpty)
     }
 
     @ViewBuilder
@@ -385,7 +311,7 @@ struct TranscriptDetailView: View {
                 ForEach(blocks) { block in
                     TranscriptBlockView(
                         block: block,
-                        isActive: activeBlock?.id == block.id,
+                        isActive: activeBlockID == block.id,
                         searchRanges: searchState.ranges(in: block),
                         activeSearchRange: searchState.activeRange(in: block),
                         onTap: {
@@ -403,33 +329,6 @@ struct TranscriptDetailView: View {
         }
     }
 
-    private var speakersButton: some View {
-        Button {
-            viewModel.loadProfiles()
-            isSpeakerListShown.toggle()
-        } label: {
-            Label("Speakers", systemImage: "person.2")
-        }
-        .help("Speakers")
-        .accessibilityLabel("Speakers")
-        .disabled(!hasTranscript || spliceEditor != nil || isRestoringOriginal)
-        .popover(isPresented: $isSpeakerListShown, arrowEdge: .bottom) {
-            if let transcript = viewModel.shownTranscript {
-                SessionSpeakerListView(
-                    transcript: transcript,
-                    profiles: viewModel.profiles,
-                    onRename: { id, name in viewModel.renameSpeaker(id: id, to: name, undoManager: undoManager) },
-                    onMerge: { id, targetID in viewModel.mergeSpeaker(id, into: targetID, undoManager: undoManager) },
-                    onReset: { id in viewModel.resetSpeaker(id, undoManager: undoManager) }
-                )
-            }
-        }
-    }
-
-    private var hasTranscript: Bool {
-        viewModel.shownTranscript != nil
-    }
-
     private var blocks: [TranscriptBlock] {
         viewModel.blocks
     }
@@ -440,10 +339,6 @@ struct TranscriptDetailView: View {
 
     private var isSearchVisible: Bool {
         viewModel.isSearchVisible
-    }
-
-    private var activeBlock: TranscriptBlock? {
-        viewModel.activeBlock(at: audioPlayerViewModel.currentTime)
     }
 
     private func speakerEditing(for block: TranscriptBlock) -> TranscriptBlockView.SpeakerEditing {
@@ -548,7 +443,7 @@ struct TranscriptDetailView: View {
 
     private func restoreOriginal() {
         guard let onRestoreOriginal else { return }
-        isSpeakerListShown = false
+        toolbarLink.isSpeakerListShown = false
         renamingBlockID = nil
         isRestoringOriginal = true
         restoreError = nil
@@ -572,5 +467,69 @@ struct TranscriptDetailView: View {
             editingTitle = session.title
             onTitleNotSaved()
         }
+    }
+}
+
+/// Which of the session toolbar's items show. Sessions of one kind show the same items, so
+/// switching between them leaves the window's toolbar as it is.
+struct SessionToolbarVisibility: Equatable {
+    /// What the detail column shows. `none` covers the new-session panel and a running recording,
+    /// which have no transcript toolbar.
+    enum Kind: Equatable {
+        case none
+        case recording(isSpliced: Bool)
+        case imported
+    }
+
+    var showsSessionItems: Bool
+    var showsRecordingItems: Bool
+    var showsRestoreOriginal: Bool
+
+    init(showsSessionItems: Bool, showsRecordingItems: Bool, showsRestoreOriginal: Bool) {
+        self.showsSessionItems = showsSessionItems
+        self.showsRecordingItems = showsRecordingItems
+        self.showsRestoreOriginal = showsRestoreOriginal
+    }
+
+    init(kind: Kind) {
+        switch kind {
+        case .none:
+            self.init(showsSessionItems: false, showsRecordingItems: false, showsRestoreOriginal: false)
+        case .recording(let isSpliced):
+            // Only recordings carry tags and splice into parts.
+            self.init(showsSessionItems: true, showsRecordingItems: true, showsRestoreOriginal: isSpliced)
+        case .imported:
+            self.init(showsSessionItems: true, showsRecordingItems: false, showsRestoreOriginal: false)
+        }
+    }
+}
+
+/// Connects the window's session toolbar to the transcript the detail column shows. The detail view
+/// is rebuilt for each session and sets `detail` while it is shown; the toolbar outlives it.
+@MainActor
+@Observable
+final class SessionToolbarLink {
+    /// The shown transcript's model, or nil while no transcript view is shown.
+    var detail: TranscriptDetailViewModel?
+    /// The Speakers popover, which the toolbar shows and the detail view closes.
+    var isSpeakerListShown = false
+}
+
+/// Reports the passage at the player's time through `activeBlockID`, changing it only when the
+/// passage changes. The player's time moves every 50 ms. Only this view's body reads it, so the
+/// view that shows the transcript updates when the playing passage changes, not on every tick.
+struct ActivePassageFollower: View {
+    let player: AudioPlayerViewModel
+    let blocks: [TranscriptBlock]
+    @Binding var activeBlockID: UUID?
+
+    var body: some View {
+        let id = TranscriptDetailViewModel.activeBlock(for: blocks, currentTime: player.currentTime)?.id
+        Color.clear
+            .onChange(of: id, initial: true) { _, newID in
+                if activeBlockID != newID {
+                    activeBlockID = newID
+                }
+            }
     }
 }

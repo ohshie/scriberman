@@ -165,40 +165,6 @@ struct RecordingStatusTests {
         #expect(source.contains("isPulsing"))
     }
 
-    // MARK: - Interrupted-capture marker
-
-    @Test(.tags(.sourceLint))
-    func testRecordingSessionRowShowsTheInterruptedCaptureMarker() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        #expect(source.contains("session.wasCaptureInterrupted"))
-        #expect(source.contains("Capture was interrupted and resumed"))
-        #expect(source.contains("exclamationmark.triangle.fill"))
-    }
-
-    /// An interrupted recording succeeded and its audio is usable, so it must not borrow the
-    /// `.error` treatment.
-    @Test(.tags(.sourceLint))
-    func testInterruptedCaptureIsNotShownAsAnError() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        let markerRange = try #require(source.range(of: "session.wasCaptureInterrupted"))
-        let block = source[markerRange.lowerBound...].prefix(400)
-        #expect(!block.contains("xmark"))
-        #expect(!block.contains(".red"))
-    }
-
-    /// The screen-capture warning and the interrupted-capture marker are independent conditions;
-    /// a recording that hit both shows both rather than one replacing the other.
-    @Test(.tags(.sourceLint))
-    func testBothCaptureCaveatsCanAppearTogether() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        let screenWarning = try #require(source.range(of: "session.screenCaptureWarning != nil"))
-        let interrupted = try #require(source.range(of: "session.wasCaptureInterrupted"))
-        #expect(screenWarning.upperBound < interrupted.lowerBound)
-        // Separate `if` conditions, not an `else if` chain.
-        let between = String(source[screenWarning.upperBound..<interrupted.lowerBound])
-        #expect(!between.contains("else"))
-    }
-
     // MARK: - Tag assignment menu
 
     // MARK: - One duration, one formatter
@@ -302,26 +268,18 @@ struct RecordingStatusTests {
     @Test(.tags(.sourceLint))
     func testTheListAndTheDetailToolbarShareOneAssignmentMenu() throws {
         let jobs = try jobsViewSource()
-        let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let detail = try String(
-            contentsOf: testsDirectory.appendingPathComponent("../UI/TranscriptDetailView.swift"),
-            encoding: .utf8
-        )
+        let toolbar = try sessionToolbarSource()
         #expect(jobs.contains("TagAssignmentMenuContent(session: session)"))
-        #expect(detail.contains("TagAssignmentMenuContent(session: recording)"))
+        #expect(toolbar.contains("TagAssignmentMenuContent(session: recording)"))
     }
 
     /// Tags are a session action, so the detail toolbar carries the control in its own group.
     @Test(.tags(.sourceLint))
     func testTheDetailToolbarCarriesATagsControl() throws {
-        let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let detail = try String(
-            contentsOf: testsDirectory.appendingPathComponent("../UI/TranscriptDetailView.swift"),
-            encoding: .utf8
-        )
-        #expect(detail.contains("Label(\"Tags\", systemImage: \"tag\")"))
+        let toolbar = try sessionToolbarSource()
+        #expect(toolbar.contains("Label(\"Tags\", systemImage: \"tag\")"))
         // Only recordings carry tags; an imported session shows no control.
-        #expect(detail.contains("if let recording = session as? RecordingSession"))
+        #expect(toolbar.contains("if visibility.showsRecordingItems {"))
     }
 
     /// The search field and the filter control must survive a filter or query that matches
@@ -479,11 +437,7 @@ struct RecordingStatusTests {
     /// Reprocess is reached through the Session menu instead.
     @Test(.tags(.sourceLint))
     func testTheDetailToolbarKeepsOnlyTheGroupedActions() throws {
-        let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        let detail = try String(
-            contentsOf: testsDirectory.appendingPathComponent("../UI/TranscriptDetailView.swift"),
-            encoding: .utf8
-        )
+        let detail = try sessionToolbarSource()
         #expect(detail.components(separatedBy: "ToolbarSpacer(.fixed, placement: .primaryAction)").count - 1 == 4)
         #expect(detail.contains("Label(\"Export\", systemImage: \"square.and.arrow.up\")"))
         #expect(!detail.contains("Label(\"Reprocess\""))
@@ -504,7 +458,7 @@ struct RecordingStatusTests {
             let hstackEnd = try #require(rest.range(of: "}"))
             let sameLine = rest[..<hstackEnd.lowerBound]
             #expect(sameLine.contains("Spacer(minLength:"))
-            #expect(sameLine.contains("relativeTimestampText(for: session.createdAt)"))
+            #expect(sameLine.contains("listTimestampText(for: session.createdAt)"))
         }
     }
 
@@ -513,7 +467,7 @@ struct RecordingStatusTests {
         for file in ["RecordingSessionRow.swift", "ImportedSessionRow.swift"] {
             let source = try sourceForFile(named: file)
             // Exactly one reference, and it is the one on the duration line.
-            let occurrences = source.components(separatedBy: "relativeTimestampText").count - 1
+            let occurrences = source.components(separatedBy: "listTimestampText").count - 1
             #expect(occurrences == 1)
         }
     }
@@ -578,37 +532,6 @@ struct RecordingStatusTests {
     }
 
     // MARK: - Incomplete-capture marker
-
-    @Test(.tags(.sourceLint))
-    func testRecordingSessionRowShowsTheIncompleteCaptureMarker() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        #expect(source.contains("session.hasIncompleteCapturedAudio"))
-        #expect(source.contains("Recorded, but some segments may be missing"))
-    }
-
-    /// A recording with missing segments still succeeded, so it must not borrow the error look.
-    @Test(.tags(.sourceLint))
-    func testIncompleteCaptureIsNotShownAsAnError() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        let markerRange = try #require(source.range(of: "session.hasIncompleteCapturedAudio"))
-        let block = source[markerRange.lowerBound...].prefix(400)
-        #expect(!block.contains("xmark"))
-        #expect(!block.contains(".red"))
-    }
-
-    /// All four capture caveats are independent conditions, shown together rather than one
-    /// replacing another.
-    @Test(.tags(.sourceLint))
-    func testAllCaptureCaveatsCanAppearTogether() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        let screen = try #require(source.range(of: "session.screenCaptureWarning != nil"))
-        let interrupted = try #require(source.range(of: "session.wasCaptureInterrupted"))
-        let incomplete = try #require(source.range(of: "session.hasIncompleteCapturedAudio"))
-        #expect(screen.upperBound < interrupted.lowerBound)
-        #expect(interrupted.upperBound < incomplete.lowerBound)
-        let between = String(source[interrupted.upperBound..<incomplete.lowerBound])
-        #expect(!between.contains("else"))
-    }
 
     @Test
     func testIncompleteCaptureMarkerCoversBothConditions() {
@@ -863,14 +786,15 @@ struct RecordingSessionTests {
     @Test(.tags(.sourceLint))
     func testTranscriptDetailViewIncludesAITransformationUIElements() throws {
         let source = try transcriptDetailSource()
+        let toolbar = try sessionToolbarSource()
 
-        #expect(source.contains("Label(\"Transform\", systemImage: \"sparkles\")"))
+        #expect(toolbar.contains("Label(\"Transform\", systemImage: \"sparkles\")"))
         #expect(source.contains("await viewModel.runTransformation()"))
         #expect(source.contains("AITransformationPreviewCard("))
         #expect(source.contains("SkeletonView()"))
-        #expect(source.contains("Button(\"Open AI Settings\")"))
-        #expect(source.contains("appState.requestedSettingsTab = .ai"))
-        #expect(source.contains("shouldWarnAboutTranscriptLength"))
+        #expect(toolbar.contains("Button(\"Open AI Settings\")"))
+        #expect(toolbar.contains("appState.requestedSettingsTab = .ai"))
+        #expect(toolbar.contains("shouldWarnAboutTranscriptLength"))
         #expect(source.contains("copyToPasteboard(latestTransformation.resultText)"))
         #expect(source.contains("latestTransformation.resultText"))
         #expect(!source.contains("Picker(\"Prompt\""))
@@ -922,10 +846,18 @@ struct RecordingSessionTests {
     private func transcriptDetailSource() throws -> String {
         try sourceForFile(named: "TranscriptDetailView.swift")
     }
-
     private func sourceForFile(named fileName: String) throws -> String {
         let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let fileURL = testsDirectory.appendingPathComponent("../UI/\(fileName)")
         return try String(contentsOf: fileURL, encoding: .utf8)
     }
+}
+
+/// The window's session toolbar: AppShellView's `sessionToolbar(for:)`, up to the next function.
+private func sessionToolbarSource() throws -> String {
+    let testsDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    let shell = try String(contentsOf: testsDirectory.appendingPathComponent("../UI/AppShellView.swift"), encoding: .utf8)
+    let start = try #require(shell.range(of: "private func sessionToolbar(for"))
+    let end = try #require(shell.range(of: "private func sessionToolbarKind(for", range: start.upperBound..<shell.endIndex))
+    return String(shell[start.lowerBound..<end.lowerBound])
 }

@@ -51,7 +51,7 @@ struct PendingDeletionsView: View {
 
                 // Date and duration as the session list shows them.
                 HStack(spacing: 6) {
-                    Text(JobsViewModel.relativeTimestampText(for: row.createdAt))
+                    Text(JobsViewModel.listTimestampText(for: row.createdAt))
                     Text("•")
                     Text(TimeFormatter.displayFormat(seconds: Float(row.duration)))
                     Spacer(minLength: 8)
