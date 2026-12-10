@@ -1,34 +1,27 @@
-<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" standalone="yes"?>
 <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
     <channel>
         <title>Scriberman</title>
         <item>
             <title>1.2.3</title>
-            <pubDate>Tue, 08 Dec 2026 23:48:24 +0100</pubDate>
-            <sparkle:channel>beta</sparkle:channel>
-            <sparkle:version>46</sparkle:version>
+            <pubDate>Thu, 10 Dec 2026 23:11:35 +0100</pubDate>
+            <sparkle:version>47</sparkle:version>
             <sparkle:shortVersionString>1.2.3</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <description><![CDATA[<h2>Scriberman 1.2.3</h2>
-<p>Scriberman 1.2.3 release.</p>
-]]></description>
-            <enclosure url="https://github.com/ohshie/scriberman/releases/download/v1.2.3-beta.46/Scriberman-1.2.3-46-arm64.dmg" length="18320467" type="application/octet-stream" sparkle:edSignature="IbCDeNets4rS80LFFo3jBEWOIEGkI3/Xk9ycs936uyXZAc8GriDSveH1xNs1FpSLtLmdUv+Nkic2h29b3otdBQ=="/>
-        </item>
-    <item>
-            <title>1.2.2</title>
-            <pubDate>Tue, 08 Dec 2026 15:14:02 +0100</pubDate>
-            <sparkle:version>45</sparkle:version>
-            <sparkle:shortVersionString>1.2.2</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description><![CDATA[<h2>Scriberman 1.2.2</h2>
+<h3>New</h3>
+<ul>
+  <li>The session list shows when each recording started: the time for today, the date and time for earlier days.</li>
+  <li>Capture warnings under a recording fade out over the day after it ends. The session view keeps them as an orange triangle next to the date; click it to see them.</li>
+</ul>
 <h3>Fixes</h3>
 <ul>
-  <li>Stopping a long recording no longer leaves it stuck finishing the transcript.</li>
-  <li>Dictation text appears right away, even while Scriberman is busy.</li>
+  <li>Playback uses less than half the CPU it did.</li>
+  <li>Switching between sessions no longer rebuilds the toolbar each time.</li>
 </ul>
 ]]></description>
-            <enclosure url="https://github.com/ohshie/scriberman/releases/download/v1.2.2/Scriberman-1.2.2-45-arm64.dmg" length="18315239" type="application/octet-stream" sparkle:edSignature="VptHSeVf4FVxEWbFceFXubKP7ikmoM7P78jmIRkcclQbRBEwu8LOxo8uaAgM6e/qojZYEBjIhsz76m0maBhwDg=="/>
-        </item></channel>
+            <enclosure url="https://github.com/ohshie/scriberman/releases/download/v1.2.3/Scriberman-1.2.3-47-arm64.dmg" length="18333486" type="application/octet-stream" sparkle:edSignature="wjE5bL+5xb/30ExKdlSNK8jwzAg/quBqBkVd9FOK35DFkd5qwCW457iCQep2GN66fUq7B6uQwBvC/DOPMRS9Cw=="/>
+        </item>
+    </channel>
 </rss>
