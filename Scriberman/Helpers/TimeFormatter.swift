@@ -65,8 +65,14 @@ enum TimeFormatter {
         date.formatted(Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).month(.abbreviated).day())
     }
 
-    /// Day, month and time without the year: the title of a finished recording.
+    /// Day, month and time without the year: the title of a finished recording, and the list
+    /// timestamp of a session from an earlier day.
     static func displayMonthDayTime(_ date: Date, locale: Locale = .current, calendar: Calendar = .current) -> String {
         date.formatted(Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).month(.abbreviated).day().hour().minute())
+    }
+
+    /// Time of day alone: the list timestamp of a session from today.
+    static func displayTime(_ date: Date, locale: Locale = .current, calendar: Calendar = .current) -> String {
+        date.formatted(Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).hour().minute())
     }
 }

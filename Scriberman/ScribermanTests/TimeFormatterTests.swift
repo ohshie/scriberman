@@ -142,18 +142,51 @@ struct TimeFormatterTests {
         #expect(Self.dateTime(identifier).hasPrefix(Self.monthDay(identifier)))
     }
 
-    /// The list row for a session from an earlier day.
+    private static func time(_ identifier: String) -> String {
+        TimeFormatter.displayTime(sample, locale: Locale(identifier: identifier), calendar: calendar(identifier))
+    }
+
+    @Test
+    func displayTimeFollowsTheRegionAndClock() {
+        #expect(Self.time("en_US") == "4:09\u{202F}PM")
+        #expect(Self.time("en_GB") == "16:09")
+        #expect(Self.time("ru_RU") == "16:09")
+        #expect(Self.time("en_US@hours=h23") == "16:09")
+        #expect(Self.time("en_GB@hours=h12") == "4:09\u{202F}pm")
+    }
+
     @MainActor
-    @Test(arguments: ["en_US", "en_GB", "ru_RU"])
-    func listRowUsesTheMonthDayDisplay(identifier: String) {
-        let calendar = Self.calendar(identifier)
-        let row = JobsViewModel.relativeTimestampText(
-            for: Self.sample,
-            referenceDate: Self.sample.addingTimeInterval(3 * 86_400),
-            calendar: calendar,
+    private static func listTimestamp(_ identifier: String, referenceDate: Date) -> String {
+        JobsViewModel.listTimestampText(
+            for: sample,
+            referenceDate: referenceDate,
+            calendar: calendar(identifier),
             locale: Locale(identifier: identifier)
         )
-        #expect(row == Self.monthDay(identifier))
+    }
+
+    /// The list row for a session from today: the time it started, nothing else.
+    @MainActor
+    @Test(arguments: ["en_US", "en_GB", "ru_RU", "en_US@hours=h23", "en_GB@hours=h12"])
+    func listRowShowsTheTimeForToday(identifier: String) {
+        let row = Self.listTimestamp(identifier, referenceDate: Self.sample.addingTimeInterval(3 * 3_600))
+        #expect(row == Self.time(identifier))
+    }
+
+    /// The list row for a session from an earlier day: day, month and time.
+    @MainActor
+    @Test(arguments: ["en_US", "en_GB", "ru_RU", "en_US@hours=h23", "en_GB@hours=h12"])
+    func listRowShowsTheDateAndTimeForAnotherDay(identifier: String) {
+        let row = Self.listTimestamp(identifier, referenceDate: Self.sample.addingTimeInterval(3 * 86_400))
+        #expect(row == Self.monthDayTime(identifier))
+    }
+
+    /// Yesterday is another day, even when it is less than 24 hours ago.
+    @MainActor
+    @Test
+    func listRowShowsTheDateForYesterdayEvenWithinADay() {
+        let row = Self.listTimestamp("en_GB", referenceDate: Self.sample.addingTimeInterval(8 * 3_600 + 60))
+        #expect(row == "18 Oct at 16:09")
     }
 
     // MARK: - Call sites
