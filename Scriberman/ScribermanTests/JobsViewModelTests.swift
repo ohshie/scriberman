@@ -156,34 +156,24 @@ final class JobsViewModelTests {
         }
     }
 
+    /// Today's rows show the time the recording started, not how long ago it was.
     @Test
-    func testRelativeTimestampFormattingForNowMinutesAndHours() {
-        let calendar = Calendar(identifier: .gregorian)
+    func testListTimestampShowsTheTimeForToday() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let locale = Locale(identifier: "en_GB")
         let referenceDate = makeDate(year: 2026, month: 3, day: 28, hour: 12)
+        let started = referenceDate.addingTimeInterval(-(3 * 3600 + 28 * 60))
 
-        #expect(
-            JobsViewModel.relativeTimestampText(
-                for: referenceDate.addingTimeInterval(-30),
-                referenceDate: referenceDate,
-                calendar: calendar
-            ) == "Now"
+        let text = JobsViewModel.listTimestampText(
+            for: started,
+            referenceDate: referenceDate,
+            calendar: calendar,
+            locale: locale
         )
-
-        #expect(
-            JobsViewModel.relativeTimestampText(
-                for: referenceDate.addingTimeInterval(-(2 * 60)),
-                referenceDate: referenceDate,
-                calendar: calendar
-            ) == "2m ago"
-        )
-
-        #expect(
-            JobsViewModel.relativeTimestampText(
-                for: referenceDate.addingTimeInterval(-(3 * 3600)),
-                referenceDate: referenceDate,
-                calendar: calendar
-            ) == "3h ago"
-        )
+        #expect(text == TimeFormatter.displayTime(started, locale: locale, calendar: calendar))
+        #expect(text != "Now")
+        #expect(!text.hasSuffix("ago"))
     }
 
     @Test

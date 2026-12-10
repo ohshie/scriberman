@@ -26,7 +26,7 @@ struct RecordingSessionRow: View {
                     Text("•")
                     Text(TimeFormatter.displayFormat(seconds: Float(session.duration)))
                     Spacer(minLength: 8)
-                    Text(JobsViewModel.relativeTimestampText(for: session.createdAt))
+                    Text(JobsViewModel.listTimestampText(for: session.createdAt))
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -38,39 +38,7 @@ struct RecordingSessionRow: View {
                     SearchSnippetView(snippet: searchSnippet)
                 }
 
-                if session.screenCaptureWarning != nil {
-                    Label("Screen recording failed", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-
-                // A caveat, not a failure: capture dropped mid-recording and came back, so the
-                // audio contains an interval of silence. Deliberately not the `.error` treatment —
-                // the recording succeeded and its audio is usable. Independent of the screen
-                // warning above, so a recording that hit both shows both.
-                if session.wasCaptureInterrupted {
-                    Label("Capture was interrupted and resumed", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-
-                // One line for both conditions: a source that stopped partway and a write that
-                // failed mean the same thing to a listener — an interval of the recording is
-                // silence. Like the caveats above, not the `.error` treatment: the recording
-                // succeeded and its audio is usable.
-                if session.hasIncompleteCapturedAudio {
-                    Label("Recorded, but some segments may be missing", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-
-                // Video was captured but screen.mov could not be produced. screen-tmp.mov is kept
-                // and recovery retries it, so this clears once a retry succeeds.
-                if session.didScreenVideoFinalizationFail {
-                    Label("Errors in screen recording occurred", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
+                caveatLabels
             }
             // Fills, so the timestamp's trailing alignment has an edge to resolve against. This is
             // also what puts the accessory column against the row's right side without a Spacer.
@@ -85,6 +53,35 @@ struct RecordingSessionRow: View {
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
+    }
+
+    /// The capture caveats, fading out over the day after the recording ends. Rows whose caveats
+    /// have already gone get no timeline, so only recent rows re-evaluate, once a minute.
+    @ViewBuilder
+    private var caveatLabels: some View {
+        let caveats = session.caveats
+        if !caveats.isEmpty, caveatOpacity(at: .now) != nil {
+            TimelineView(.everyMinute) { context in
+                if let opacity = caveatOpacity(at: context.date) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(caveats, id: \.self) { caveat in
+                            Label(caveat.text, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .opacity(opacity)
+                }
+            }
+        }
+    }
+
+    private func caveatOpacity(at now: Date) -> Double? {
+        SessionCaveat.rowOpacity(
+            recordingEnd: session.recordingEnd,
+            now: now,
+            isRecording: session.status == .recording
+        )
     }
 
     private var sourceName: String {

@@ -239,11 +239,28 @@ struct TranscriptDetailView: View {
                     }
                 }
 
-            Text(headerFactsLine)
-                .font(.headline)
-                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Text(headerFactsLine)
+                    .foregroundStyle(.secondary)
+                // A reminder of the row's capture caveats, which fade from the list after a day.
+                // Shown at any age, and not a button: there is nothing to do about them here.
+                if let caveatReminder {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .help(caveatReminder)
+                        .accessibilityLabel(caveatReminder)
+                }
+            }
+            .font(.headline)
 
         }
+    }
+
+    /// The capture caveats of a recording, one per line, or `nil` for an imported session or a
+    /// recording without any.
+    private var caveatReminder: String? {
+        guard let recording = session as? RecordingSession else { return nil }
+        return SessionCaveat.reminderText(for: recording.caveats)
     }
 
     private var headerFactsLine: String {

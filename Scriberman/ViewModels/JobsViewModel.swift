@@ -419,36 +419,28 @@ final class JobsViewModel {
         return .earlier
     }
 
-    func relativeTimestampText(
+    func listTimestampText(
         for date: Date,
         referenceDate: Date = .now,
         calendar: Calendar = .current,
         locale: Locale = .current
     ) -> String {
-        Self.relativeTimestampText(for: date, referenceDate: referenceDate, calendar: calendar, locale: locale)
+        Self.listTimestampText(for: date, referenceDate: referenceDate, calendar: calendar, locale: locale)
     }
 
-    static func relativeTimestampText(
+    /// When a session in the list was started: the time for today, the date and time for any
+    /// other day.
+    static func listTimestampText(
         for date: Date,
         referenceDate: Date = .now,
         calendar: Calendar = .current,
         locale: Locale = .current
     ) -> String {
         if calendar.isDate(date, inSameDayAs: referenceDate) {
-            let interval = max(0, Int(referenceDate.timeIntervalSince(date).rounded(.down)))
-
-            if interval < 60 {
-                return "Now"
-            }
-
-            if interval < 3_600 {
-                return "\(max(1, interval / 60))m ago"
-            }
-
-            return "\(max(1, interval / 3_600))h ago"
+            return TimeFormatter.displayTime(date, locale: locale, calendar: calendar)
         }
 
-        return TimeFormatter.displayMonthDay(date, locale: locale, calendar: calendar)
+        return TimeFormatter.displayMonthDayTime(date, locale: locale, calendar: calendar)
     }
 
     func transcribe(session: RecordingSession, context: ModelContext) {
