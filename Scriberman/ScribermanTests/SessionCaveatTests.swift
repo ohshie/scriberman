@@ -138,6 +138,49 @@ struct SessionCaveatTests {
         #expect(text == "Capture was interrupted and resumed\nErrors in screen recording occurred")
     }
 
+    // MARK: - Session-view popover
+
+    /// The screen caveat shows the full message the session saved.
+    @Test
+    func thePopoverUsesTheStoredScreenWarning() {
+        let lines = SessionCaveat.popoverLines(
+            for: [.screenRecordingFailed],
+            screenCaptureWarning: "Screen recording failed — the display may have been off."
+        )
+        #expect(lines == ["Screen recording failed — the display may have been off."])
+    }
+
+    @Test
+    func thePopoverFallsBackToTheRowTextForAnEmptyScreenWarning() {
+        for warning in [nil, "", "  \n"] as [String?] {
+            let lines = SessionCaveat.popoverLines(for: [.screenRecordingFailed], screenCaptureWarning: warning)
+            #expect(lines == ["Screen recording failed"])
+        }
+    }
+
+    /// Every other caveat keeps its row text, and the lines follow the caveats' order.
+    @Test
+    func thePopoverListsEveryCaveatInOrder() {
+        let lines = SessionCaveat.popoverLines(
+            for: SessionCaveat.allCases,
+            screenCaptureWarning: "The display was off."
+        )
+        #expect(lines == [
+            "The display was off.",
+            "Capture was interrupted and resumed",
+            "Recorded, but some segments may be missing",
+            "Errors in screen recording occurred",
+        ])
+    }
+
+    @Test
+    func theSessionGivesThePopoverItsOwnWarning() {
+        let session = makeSession()
+        session.screenCaptureWarning = "The display was off."
+        session.captureInterruptionCount = 1
+        #expect(session.caveatPopoverLines == ["The display was off.", "Capture was interrupted and resumed"])
+    }
+
     // MARK: - Call sites
 
     private func uiSource(_ fileName: String) throws -> String {
@@ -178,18 +221,30 @@ struct SessionCaveatTests {
         #expect(!block.contains(".red"))
     }
 
-    /// The header reminder: an orange triangle with the caveats as its tooltip and accessibility
-    /// label, and no button.
+    /// The header reminder: a plain button showing an orange triangle, with the caveats as its
+    /// tooltip and accessibility label, that opens a popover listing them.
     @Test(.tags(.sourceLint))
     func theHeaderShowsACaveatReminder() throws {
         let detail = try uiSource("TranscriptDetailView.swift")
         #expect(detail.contains("SessionCaveat.reminderText(for:"))
         let start = try #require(detail.range(of: "if let caveatReminder"))
-        let block = detail[start.lowerBound...].prefix(400)
+        let block = detail[start.lowerBound...].prefix(900)
+        #expect(block.contains("Button {"))
         #expect(block.contains("Image(systemName: \"exclamationmark.triangle.fill\")"))
         #expect(block.contains(".foregroundStyle(.orange)"))
+        #expect(block.contains(".buttonStyle(.plain)"))
         #expect(block.contains(".help(caveatReminder)"))
         #expect(block.contains(".accessibilityLabel(caveatReminder)"))
-        #expect(!block.contains("Button("))
+        #expect(block.contains(".popover(isPresented: $isShowingCaveats"))
+    }
+
+    /// The popover lists the session's lines, each as an orange triangle label.
+    @Test(.tags(.sourceLint))
+    func thePopoverRendersTheCaveatLines() throws {
+        let detail = try uiSource("TranscriptDetailView.swift")
+        #expect(detail.contains(".caveatPopoverLines"))
+        let start = try #require(detail.range(of: "Label(line, systemImage: \"exclamationmark.triangle.fill\")"))
+        let block = detail[start.lowerBound...].prefix(200)
+        #expect(block.contains(".foregroundStyle(.orange)"))
     }
 }

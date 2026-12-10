@@ -48,6 +48,20 @@ enum SessionCaveat: CaseIterable, Equatable {
     static func reminderText(for caveats: [SessionCaveat]) -> String? {
         caveats.isEmpty ? nil : caveats.map(\.text).joined(separator: "\n")
     }
+
+    /// The session view's popover: one line per caveat, in order. The screen caveat shows the full
+    /// message the session saved, or its row text when that message is empty; every other caveat
+    /// shows its row text.
+    static func popoverLines(for caveats: [SessionCaveat], screenCaptureWarning: String?) -> [String] {
+        caveats.map { caveat in
+            if caveat == .screenRecordingFailed,
+               let warning = screenCaptureWarning,
+               !warning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return warning
+            }
+            return caveat.text
+        }
+    }
 }
 
 extension RecordingSession {
@@ -68,6 +82,11 @@ extension RecordingSession {
             caveats.append(.screenVideoFinalizationFailed)
         }
         return caveats
+    }
+
+    /// The lines of the session view's caveat popover.
+    var caveatPopoverLines: [String] {
+        SessionCaveat.popoverLines(for: caveats, screenCaptureWarning: screenCaptureWarning)
     }
 
     /// When the recording ended: the point its caveats start fading from.

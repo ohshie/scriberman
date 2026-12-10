@@ -46,6 +46,7 @@ struct TranscriptDetailView: View {
     @State private var viewModel: TranscriptDetailViewModel
     @FocusState private var titleFocused: Bool
     @State private var isTitleHovering = false
+    @State private var isShowingCaveats = false
     @State private var scrollTargetID: UUID?
     /// The passage at the player's time, kept by `ActivePassageFollower`.
     @State private var activeBlockID: UUID?
@@ -243,12 +244,20 @@ struct TranscriptDetailView: View {
                 Text(headerFactsLine)
                     .foregroundStyle(.secondary)
                 // A reminder of the row's capture caveats, which fade from the list after a day.
-                // Shown at any age, and not a button: there is nothing to do about them here.
+                // Shown at any age; clicking it lists them in full.
                 if let caveatReminder {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .help(caveatReminder)
-                        .accessibilityLabel(caveatReminder)
+                    Button {
+                        isShowingCaveats = true
+                    } label: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.plain)
+                    .help(caveatReminder)
+                    .accessibilityLabel(caveatReminder)
+                    .popover(isPresented: $isShowingCaveats, arrowEdge: .bottom) {
+                        caveatPopover
+                    }
                 }
             }
             .font(.headline)
@@ -261,6 +270,18 @@ struct TranscriptDetailView: View {
     private var caveatReminder: String? {
         guard let recording = session as? RecordingSession else { return nil }
         return SessionCaveat.reminderText(for: recording.caveats)
+    }
+
+    private var caveatPopover: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(((session as? RecordingSession)?.caveatPopoverLines ?? []).enumerated()), id: \.offset) { _, line in
+                Label(line, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: 360, alignment: .leading)
+        .padding()
     }
 
     private var headerFactsLine: String {
