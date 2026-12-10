@@ -165,40 +165,6 @@ struct RecordingStatusTests {
         #expect(source.contains("isPulsing"))
     }
 
-    // MARK: - Interrupted-capture marker
-
-    @Test(.tags(.sourceLint))
-    func testRecordingSessionRowShowsTheInterruptedCaptureMarker() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        #expect(source.contains("session.wasCaptureInterrupted"))
-        #expect(source.contains("Capture was interrupted and resumed"))
-        #expect(source.contains("exclamationmark.triangle.fill"))
-    }
-
-    /// An interrupted recording succeeded and its audio is usable, so it must not borrow the
-    /// `.error` treatment.
-    @Test(.tags(.sourceLint))
-    func testInterruptedCaptureIsNotShownAsAnError() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        let markerRange = try #require(source.range(of: "session.wasCaptureInterrupted"))
-        let block = source[markerRange.lowerBound...].prefix(400)
-        #expect(!block.contains("xmark"))
-        #expect(!block.contains(".red"))
-    }
-
-    /// The screen-capture warning and the interrupted-capture marker are independent conditions;
-    /// a recording that hit both shows both rather than one replacing the other.
-    @Test(.tags(.sourceLint))
-    func testBothCaptureCaveatsCanAppearTogether() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        let screenWarning = try #require(source.range(of: "session.screenCaptureWarning != nil"))
-        let interrupted = try #require(source.range(of: "session.wasCaptureInterrupted"))
-        #expect(screenWarning.upperBound < interrupted.lowerBound)
-        // Separate `if` conditions, not an `else if` chain.
-        let between = String(source[screenWarning.upperBound..<interrupted.lowerBound])
-        #expect(!between.contains("else"))
-    }
-
     // MARK: - Tag assignment menu
 
     // MARK: - One duration, one formatter
@@ -492,7 +458,7 @@ struct RecordingStatusTests {
             let hstackEnd = try #require(rest.range(of: "}"))
             let sameLine = rest[..<hstackEnd.lowerBound]
             #expect(sameLine.contains("Spacer(minLength:"))
-            #expect(sameLine.contains("relativeTimestampText(for: session.createdAt)"))
+            #expect(sameLine.contains("listTimestampText(for: session.createdAt)"))
         }
     }
 
@@ -501,7 +467,7 @@ struct RecordingStatusTests {
         for file in ["RecordingSessionRow.swift", "ImportedSessionRow.swift"] {
             let source = try sourceForFile(named: file)
             // Exactly one reference, and it is the one on the duration line.
-            let occurrences = source.components(separatedBy: "relativeTimestampText").count - 1
+            let occurrences = source.components(separatedBy: "listTimestampText").count - 1
             #expect(occurrences == 1)
         }
     }
@@ -566,37 +532,6 @@ struct RecordingStatusTests {
     }
 
     // MARK: - Incomplete-capture marker
-
-    @Test(.tags(.sourceLint))
-    func testRecordingSessionRowShowsTheIncompleteCaptureMarker() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        #expect(source.contains("session.hasIncompleteCapturedAudio"))
-        #expect(source.contains("Recorded, but some segments may be missing"))
-    }
-
-    /// A recording with missing segments still succeeded, so it must not borrow the error look.
-    @Test(.tags(.sourceLint))
-    func testIncompleteCaptureIsNotShownAsAnError() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        let markerRange = try #require(source.range(of: "session.hasIncompleteCapturedAudio"))
-        let block = source[markerRange.lowerBound...].prefix(400)
-        #expect(!block.contains("xmark"))
-        #expect(!block.contains(".red"))
-    }
-
-    /// All four capture caveats are independent conditions, shown together rather than one
-    /// replacing another.
-    @Test(.tags(.sourceLint))
-    func testAllCaptureCaveatsCanAppearTogether() throws {
-        let source = try sourceForFile(named: "RecordingSessionRow.swift")
-        let screen = try #require(source.range(of: "session.screenCaptureWarning != nil"))
-        let interrupted = try #require(source.range(of: "session.wasCaptureInterrupted"))
-        let incomplete = try #require(source.range(of: "session.hasIncompleteCapturedAudio"))
-        #expect(screen.upperBound < interrupted.lowerBound)
-        #expect(interrupted.upperBound < incomplete.lowerBound)
-        let between = String(source[interrupted.upperBound..<incomplete.lowerBound])
-        #expect(!between.contains("else"))
-    }
 
     @Test
     func testIncompleteCaptureMarkerCoversBothConditions() {

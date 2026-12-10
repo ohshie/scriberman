@@ -24,7 +24,7 @@ struct ImportedSessionRow: View {
                     Text("•")
                     Text(TimeFormatter.displayFormat(seconds: Float(session.duration)))
                     Spacer(minLength: 8)
-                    Text(JobsViewModel.relativeTimestampText(for: session.createdAt))
+                    Text(JobsViewModel.listTimestampText(for: session.createdAt))
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
